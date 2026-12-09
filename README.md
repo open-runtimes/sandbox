@@ -126,6 +126,48 @@ sandbox reports ready.
 `{"status": "ok"}` once the server is listening. This is the pool's probe
 subject.
 
+### `POST /persist`
+
+Only on a persistent sandbox (one started with `SANDBOX_PERSIST_ENDPOINT`).
+Captures the sandbox's filesystem and uploads it, answering
+`{"etag", "size"}` once storage has confirmed it. The orchestrator calls it
+when it stops a sandbox. `507` when the capture is larger than
+`SANDBOX_PERSIST_MAX_BYTES`; the previous capture is left in place.
+
+## Persistence
+
+A persistent sandbox keeps its whole writable filesystem across stop and
+resume: the workspace, `HOME`, and anything installed into the image's own
+paths (`apt install`, `pip install`, `npm install -g`). Memory is not kept, so
+processes start again on resume.
+
+1. **At start, before serving**, the server records what the image contains,
+   then downloads the last capture and applies it. With no capture yet it is a
+   first run. A download that fails stops the server from starting, because a
+   sandbox serving an empty filesystem would save over its only capture.
+2. **A capture** walks the filesystem and archives what differs from the image
+   (new and changed files, directories and symlinks, compared by size, times,
+   mode and owner), plus a list of the image's paths that were deleted, as one
+   gzipped tar. It is cumulative against the image, so each capture replaces
+   the last one whole.
+3. **Captures run** on `POST /persist` and every `SANDBOX_PERSIST_INTERVAL` in
+   the background. One with nothing new since the last upload uploads nothing.
+
+It is done from inside the sandbox because under gVisor the root filesystem's
+writes live in the sandbox's own overlay, which the host cannot read as files.
+The server holds no storage credentials: it asks
+`$SANDBOX_PERSIST_ENDPOINT/presign` (the workload sidecar, on the pod's
+loopback) for a pre-signed URL for the one object it persists to.
+
+Never captured or restored: `/proc`, `/sys`, `/dev`, `/run`, `/var/run`,
+`/var/cache`, `/var/lib/apt/lists`, the files the container runtime writes
+(`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`, `/etc/mtab`), the server's
+own binary, fifos, sockets and devices. Hard links are stored as separate
+files.
+
+S3 answers a missing object `404` only to credentials that may list the
+bucket. Without `s3:ListBucket` a first run gets `403`, which fails the start.
+
 ## Configuration
 
 | Variable | Default | |
@@ -133,6 +175,10 @@ subject.
 | `SANDBOX_WORKSPACE` | `/workspace` | working directory for exec, root for `/files` |
 | `SANDBOX_PORT` | `3000` | listen port |
 | `SANDBOX_SHELL` | `/bin/sh` | shell commands, processes and terminals run through |
+| `SANDBOX_PERSIST_ENDPOINT` | — | turns on [persistence](#persistence): the base URL of the sidecar's persist routes |
+| `SANDBOX_PERSIST_INTERVAL` | `5m` | how often a persistent sandbox captures in the background; `0` turns it off |
+| `SANDBOX_PERSIST_MAX_BYTES` | `0` | largest capture, compressed; `0` is no limit |
+| `SANDBOX_PERSIST_EXCLUDE` | — | comma-separated extra paths never captured, e.g. `/root/.cache,/workspace/node_modules` |
 
 ## Running it
 

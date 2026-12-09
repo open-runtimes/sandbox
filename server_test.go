@@ -12,7 +12,7 @@ import (
 
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(newServer(t.TempDir(), "/bin/sh"))
+	srv := httptest.NewServer(newServer(t.TempDir(), "/bin/sh", nil))
 	t.Cleanup(srv.Close)
 	return srv
 }

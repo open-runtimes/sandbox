@@ -12,11 +12,14 @@ type server struct {
 	// would race on a shared filesystem. A busy sandbox answers 409.
 	seat      chan struct{}
 	processes processes
-	mux       *http.ServeMux
+	// persist captures the sandbox's filesystem; nil when it is not kept.
+	persist *persister
+	mux     *http.ServeMux
 }
 
-func newServer(workspace, shell string) *server {
+func newServer(workspace, shell string, persist *persister) *server {
 	s := &server{
+		persist:   persist,
 		workspace: workspace,
 		shell:     shell,
 		seat:      make(chan struct{}, 1),
@@ -34,6 +37,9 @@ func newServer(workspace, shell string) *server {
 	s.mux.HandleFunc("GET /files/{path...}", s.readFile)
 	s.mux.HandleFunc("PUT /files/{path...}", s.writeFile)
 	s.mux.HandleFunc("DELETE /files/{path...}", s.deleteFile)
+	if persist != nil {
+		s.mux.HandleFunc("POST /persist", s.handlePersist)
+	}
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
