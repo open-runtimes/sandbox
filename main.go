@@ -23,14 +23,35 @@ func main() {
 		os.Exit(1)
 	}
 
-	srv := &http.Server{
-		Addr:              ":" + env("SANDBOX_PORT", "3000"),
-		Handler:           newServer(workspace, env("SANDBOX_SHELL", "/bin/sh")),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// A persistent sandbox restores before it serves: the first command must
+	// see its files, and a failed restore must not leave an empty sandbox
+	// that would save over its only capture.
+	persist, err := newPersister(log)
+	if err != nil {
+		log.Error("persist config", "error", err)
+		os.Exit(1)
+	}
+	if persist != nil {
+		interval, err := time.ParseDuration(env("SANDBOX_PERSIST_INTERVAL", "5m"))
+		if err != nil {
+			log.Error("persist config", "error", err)
+			os.Exit(1)
+		}
+		if err := persist.start(ctx); err != nil {
+			log.Error("persist", "error", err)
+			os.Exit(1)
+		}
+		go persist.loop(ctx, interval)
+	}
+
+	srv := &http.Server{
+		Addr:              ":" + env("SANDBOX_PORT", "3000"),
+		Handler:           newServer(workspace, env("SANDBOX_SHELL", "/bin/sh"), persist),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
 	go func() {
 		<-ctx.Done()

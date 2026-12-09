@@ -1,0 +1,734 @@
+package main
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Persistence keeps a sandbox's filesystem across stop and resume. When the
+// sandbox is started with SANDBOX_PERSIST_ENDPOINT, the server:
+//
+//  1. records what the image contains before anything runs (the baseline);
+//  2. restores the sandbox's last capture over it, before it serves;
+//  3. captures what differs from the baseline on POST /persist, and every
+//     interval in the background, as one gzipped tar uploaded over the
+//     previous one.
+//
+// A capture is the whole writable filesystem relative to the image: new and
+// changed files, directories and symlinks, plus a list of the image's paths
+// that were deleted. It is made from inside the sandbox because under gVisor
+// the root filesystem's writes live in the sandbox's own overlay, where nothing
+// outside can read them as files.
+//
+// The server never holds storage credentials. It asks the endpoint (the
+// workload sidecar, on the pod's loopback) for a pre-signed URL for the one
+// object the sandbox persists to, and uses it.
+
+// deletedName is the archive entry listing deleted image paths, one per line.
+// It is the last entry, and a path of that name in the sandbox is not captured.
+const deletedName = ".sandbox-persist-deleted"
+
+// tempPattern names the capture's temporary file, which is never captured.
+const tempPattern = ".sandbox-persist-*.tar.gz"
+
+// errTooLarge fails a capture whose archive passes the size cap.
+var errTooLarge = errors.New("capture exceeds the persist size limit")
+
+// defaultSkip returns the paths never captured or restored, relative to the
+// root: kernel filesystems, the files the container runtime writes into every
+// container, and caches that are cheaper to rebuild than to store.
+func defaultSkip() []string {
+	return []string{
+		"proc", "sys", "dev", "run", "var/run",
+		"etc/hosts", "etc/hostname", "etc/resolv.conf", "etc/mtab",
+		"var/cache", "var/lib/apt/lists",
+	}
+}
+
+// fileState is what a capture compares to tell a changed path from the image's.
+type fileState struct {
+	mode       fs.FileMode
+	size       int64
+	mtime      int64
+	ctime      int64
+	uid, gid   uint32
+	linkTarget string
+}
+
+// Saved is what a capture left in storage.
+type Saved struct {
+	ETag string `json:"etag"`
+	Size int64  `json:"size"`
+}
+
+type persister struct {
+	endpoint string // the sidecar's persist base URL
+	root     string // the filesystem captured; "/" outside tests
+	skip     []string
+	maxBytes int64 // 0 = no cap
+	tmpDir   string
+	self     string // this binary, never overwritten by a restore
+	client   *http.Client
+	log      *slog.Logger
+
+	baseline map[string]fileState
+
+	mu         sync.Mutex // one capture at a time
+	lastDigest uint64
+	lastSaved  *Saved
+}
+
+// newPersister reads its configuration from the environment. It returns nil
+// for a sandbox that is not persistent.
+func newPersister(log *slog.Logger) (*persister, error) {
+	endpoint := os.Getenv("SANDBOX_PERSIST_ENDPOINT")
+	if endpoint == "" {
+		return nil, nil
+	}
+	maxBytes, err := envInt("SANDBOX_PERSIST_MAX_BYTES", 0)
+	if err != nil {
+		return nil, err
+	}
+	skip := defaultSkip()
+	for p := range strings.SplitSeq(os.Getenv("SANDBOX_PERSIST_EXCLUDE"), ",") {
+		if p = strings.Trim(strings.TrimSpace(p), "/"); p != "" {
+			skip = append(skip, p)
+		}
+	}
+	self, _ := os.Executable()
+	return &persister{
+		endpoint: strings.TrimSuffix(endpoint, "/"),
+		root:     "/",
+		skip:     skip,
+		maxBytes: maxBytes,
+		tmpDir:   os.TempDir(),
+		self:     self,
+		client:   &http.Client{},
+		log:      log,
+	}, nil
+}
+
+// start records the baseline and restores the last capture. It must finish
+// before the sandbox serves: a sandbox that serves an empty filesystem after
+// a failed restore would overwrite its only capture with nothing on its next
+// save, so a failed restore fails the start.
+func (p *persister) start(ctx context.Context) error {
+	began := time.Now()
+	baseline, err := p.snapshot()
+	if err != nil {
+		return fmt.Errorf("record baseline: %w", err)
+	}
+	p.baseline = baseline
+	p.log.Info("persist baseline recorded", "paths", len(baseline), "millis", time.Since(began).Milliseconds())
+
+	began = time.Now()
+	saved, err := p.restore(ctx)
+	if err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	if saved == nil {
+		p.log.Info("persist: nothing to restore, first run")
+		return nil
+	}
+	// What was just restored is what storage holds, so the next capture
+	// uploads only once something changes.
+	if plan, err := p.plan(); err == nil {
+		p.lastDigest, p.lastSaved = plan.digest, saved
+	}
+	p.log.Info("persist restored", "size", saved.Size, "millis", time.Since(began).Milliseconds())
+	return nil
+}
+
+// loop captures every interval until ctx ends.
+func (p *persister) loop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			capture, cancel := context.WithTimeout(ctx, 15*time.Minute)
+			if _, err := p.capture(capture); err != nil {
+				p.log.Warn("persist: background capture failed", "error", err)
+			}
+			cancel()
+		}
+	}
+}
+
+// handlePersist serves POST /persist: a confirmed capture.
+func (s *server) handlePersist(w http.ResponseWriter, r *http.Request) {
+	saved, err := s.persist.capture(r.Context())
+	switch {
+	case errors.Is(err, errTooLarge):
+		writeError(w, http.StatusInsufficientStorage, err.Error())
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	default:
+		writeJSON(w, http.StatusOK, saved)
+	}
+}
+
+// skipped reports whether a root-relative path is never captured.
+func (p *persister) skipped(rel string) bool {
+	if rel == deletedName {
+		return true
+	}
+	for _, s := range p.skip {
+		if rel == s || strings.HasPrefix(rel, s+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// walk visits every capturable path under the root, relative to it, with its
+// lstat. Unreadable directories are skipped: the sandbox could not have
+// changed what it cannot read.
+func (p *persister) walk(visit func(rel string, info fs.FileInfo) error) error {
+	tmp := filepath.Clean(p.tmpDir)
+	return filepath.WalkDir(p.root, func(abs string, d fs.DirEntry, err error) error {
+		rel, relErr := filepath.Rel(p.root, abs)
+		if relErr != nil {
+			return relErr
+		}
+		rel = filepath.ToSlash(rel)
+		if err != nil {
+			if rel == "." {
+				return err
+			}
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if rel == "." {
+			return nil
+		}
+		if p.skipped(rel) || abs == p.self {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if filepath.Dir(abs) == tmp {
+			if ok, _ := filepath.Match(tempPattern, d.Name()); ok {
+				return nil
+			}
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // gone since it was listed
+		}
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode().IsRegular(), info.IsDir(), info.Mode()&fs.ModeSymlink != 0:
+		default:
+			return nil // fifos, sockets and devices are not files to keep
+		}
+		return visit(rel, info)
+	})
+}
+
+func (p *persister) stat(rel string, info fs.FileInfo) fileState {
+	e := statOf(info)
+	if info.Mode()&fs.ModeSymlink != 0 {
+		e.linkTarget, _ = os.Readlink(filepath.Join(p.root, rel))
+	}
+	return e
+}
+
+func (p *persister) snapshot() (map[string]fileState, error) {
+	paths := map[string]fileState{}
+	err := p.walk(func(rel string, info fs.FileInfo) error {
+		paths[rel] = p.stat(rel, info)
+		return nil
+	})
+	return paths, err
+}
+
+// plan is what one capture writes.
+type plan struct {
+	changed []string // root-relative, in walk order (parents first)
+	deleted []string // topmost deleted image paths, sorted
+	digest  uint64   // identifies the plan, to skip an upload of nothing new
+}
+
+func (p *persister) plan() (*plan, error) {
+	out := &plan{}
+	seen := make(map[string]bool, len(p.baseline))
+	h := fnv.New64a()
+	err := p.walk(func(rel string, info fs.FileInfo) error {
+		seen[rel] = true
+		cur := p.stat(rel, info)
+		if base, ok := p.baseline[rel]; ok && base == cur {
+			return nil
+		}
+		out.changed = append(out.changed, rel)
+		writeDigest(h, rel, cur)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for rel := range p.baseline {
+		if !seen[rel] && !p.deletedAncestor(rel, seen) {
+			out.deleted = append(out.deleted, rel)
+		}
+	}
+	slices.Sort(out.deleted)
+	for _, rel := range out.deleted {
+		_, _ = h.Write([]byte("\x00deleted\x00" + rel))
+	}
+	out.digest = h.Sum64()
+	return out, nil
+}
+
+// deletedAncestor reports whether a deleted path lies under an image directory
+// that was deleted too, which already covers it: only the topmost deleted path
+// is listed.
+func (p *persister) deletedAncestor(rel string, seen map[string]bool) bool {
+	for dir := path.Dir(rel); dir != "."; dir = path.Dir(dir) {
+		if _, inBase := p.baseline[dir]; inBase && !seen[dir] {
+			return true
+		}
+	}
+	return false
+}
+
+func writeDigest(h io.Writer, rel string, e fileState) {
+	_, _ = h.Write([]byte(rel))
+	_, _ = h.Write([]byte{0})
+	var buf [44]byte
+	binary.LittleEndian.PutUint32(buf[0:], uint32(e.mode))
+	binary.LittleEndian.PutUint64(buf[4:], uint64(e.size))
+	binary.LittleEndian.PutUint64(buf[12:], uint64(e.mtime))
+	binary.LittleEndian.PutUint64(buf[20:], uint64(e.ctime))
+	binary.LittleEndian.PutUint32(buf[28:], e.uid)
+	binary.LittleEndian.PutUint32(buf[32:], e.gid)
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write([]byte(e.linkTarget))
+}
+
+// capture archives what differs from the image and uploads it over the last
+// capture. A capture with nothing new since the last upload uploads nothing.
+// The upload replaces the object whole, so a capture that fails part-way
+// leaves the previous one in place.
+func (p *persister) capture(ctx context.Context) (*Saved, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	plan, err := p.plan()
+	if err != nil {
+		return nil, fmt.Errorf("walk: %w", err)
+	}
+	if p.lastSaved != nil && plan.digest == p.lastDigest {
+		return p.lastSaved, nil
+	}
+
+	archive, err := os.CreateTemp(p.tmpDir, tempPattern)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = archive.Close()
+		_ = os.Remove(archive.Name())
+	}()
+	if err := p.write(archive, plan); err != nil {
+		return nil, err
+	}
+	size, err := archive.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := archive.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+
+	etag, err := p.upload(ctx, archive, size)
+	if err != nil {
+		return nil, err
+	}
+	saved := &Saved{ETag: etag, Size: size}
+	p.lastDigest, p.lastSaved = plan.digest, saved
+	p.log.Info("persist captured", "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size)
+	return saved, nil
+}
+
+// limitWriter fails writes past a byte limit.
+type limitWriter struct {
+	w     io.Writer
+	limit int64
+	n     int64
+}
+
+func (c *limitWriter) Write(b []byte) (int, error) {
+	if c.limit > 0 && c.n+int64(len(b)) > c.limit {
+		return 0, errTooLarge
+	}
+	n, err := c.w.Write(b)
+	c.n += int64(n)
+	return n, err
+}
+
+func (p *persister) write(dst io.Writer, plan *plan) error {
+	buffered := bufio.NewWriterSize(&limitWriter{w: dst, limit: p.maxBytes}, 1<<20)
+	gz, _ := gzip.NewWriterLevel(buffered, gzip.BestSpeed)
+	tw := tar.NewWriter(gz)
+	for _, rel := range plan.changed {
+		if err := p.add(tw, rel); err != nil {
+			return err
+		}
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Name: deletedName, Typeflag: tar.TypeReg, Mode: 0o600, Format: tar.FormatPAX,
+		Size: int64(len(strings.Join(plan.deleted, "\n"))),
+	}); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(tw, strings.Join(plan.deleted, "\n")); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	if err := gz.Close(); err != nil {
+		return err
+	}
+	return buffered.Flush()
+}
+
+// add writes one path. A file that vanished or cannot be read since the plan
+// is left out; one that changed size mid-read is written at its planned size.
+func (p *persister) add(tw *tar.Writer, rel string) error {
+	abs := filepath.Join(p.root, rel)
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return nil
+	}
+	var link string
+	if info.Mode()&fs.ModeSymlink != 0 {
+		if link, err = os.Readlink(abs); err != nil {
+			return nil
+		}
+	}
+	var file *os.File
+	if info.Mode().IsRegular() {
+		if file, err = os.Open(abs); err != nil {
+			p.log.Warn("persist: unreadable file left out", "path", "/"+rel, "error", err)
+			return nil
+		}
+		defer file.Close()
+	}
+	hdr, err := tar.FileInfoHeader(info, link)
+	if err != nil {
+		return nil
+	}
+	hdr.Name = rel
+	if info.IsDir() {
+		hdr.Name += "/"
+	}
+	hdr.Uname, hdr.Gname = "", ""
+	hdr.Format = tar.FormatPAX
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	if file == nil {
+		return nil
+	}
+	n, err := io.Copy(tw, io.LimitReader(file, hdr.Size))
+	if err != nil {
+		if errors.Is(err, errTooLarge) {
+			return err
+		}
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) {
+			return err // the archive failed, not the file
+		}
+	}
+	if n < hdr.Size { // shrank while being read: pad to the size promised
+		_, err = io.CopyN(tw, zeros{}, hdr.Size-n)
+	}
+	return err
+}
+
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) {
+	clear(b)
+	return len(b), nil
+}
+
+// presign asks the sidecar for a URL for method on the sandbox's object.
+func (p *persister) presign(ctx context.Context, method string) (string, error) {
+	body, _ := json.Marshal(map[string]string{"method": method})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint+"/presign", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("presign %s: %w", method, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return "", fmt.Errorf("presign %s: %d %s", method, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var out struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.URL == "" {
+		return "", fmt.Errorf("presign %s: undecodable answer", method)
+	}
+	return out.URL, nil
+}
+
+func (p *persister) upload(ctx context.Context, body io.Reader, size int64) (string, error) {
+	url, err := p.presign(ctx, http.MethodPut)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body)
+	if err != nil {
+		return "", err
+	}
+	req.ContentLength = size // pre-signed PUTs take no chunked bodies
+	req.Header.Set("Content-Type", "application/gzip")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("upload: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return "", fmt.Errorf("upload: %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return resp.Header.Get("ETag"), nil
+}
+
+// restore extracts the last capture over the root. It returns nil, nil when
+// there is none: the first run of a persistent sandbox. S3 answers a missing
+// object 404 only to credentials that may list the bucket; without that it is
+// a 403, which fails the restore rather than risk discarding a capture.
+func (p *persister) restore(ctx context.Context) (*Saved, error) {
+	url, err := p.presign(ctx, http.MethodGet)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("download: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("download: %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	counted := &counter{r: resp.Body}
+	if err := p.extract(counted); err != nil {
+		return nil, err
+	}
+	return &Saved{ETag: resp.Header.Get("ETag"), Size: counted.n}, nil
+}
+
+type counter struct {
+	r io.Reader
+	n int64
+}
+
+func (c *counter) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += int64(n)
+	return n, err
+}
+
+// extract applies an archive to the root. A path that cannot be written is
+// logged and left: the archive was made by this sandbox's own user, so that is
+// a changed image or permission, and one file should not keep the rest of the
+// sandbox from starting.
+func (p *persister) extract(src io.Reader) error {
+	gz, err := gzip.NewReader(src)
+	if err != nil {
+		return fmt.Errorf("open archive: %w", err)
+	}
+	tr := tar.NewReader(gz)
+	type dirTime struct {
+		abs   string
+		mtime time.Time
+	}
+	var dirs []dirTime
+	var deleted []string
+	failed := 0
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read archive: %w", err)
+		}
+		if hdr.Name == deletedName {
+			list, err := io.ReadAll(tr)
+			if err != nil {
+				return fmt.Errorf("read archive: %w", err)
+			}
+			deleted = strings.Split(string(list), "\n")
+			continue
+		}
+		rel, ok := cleanRel(hdr.Name)
+		if !ok || p.skipped(rel) {
+			continue
+		}
+		abs := filepath.Join(p.root, rel)
+		if abs == p.self {
+			continue
+		}
+		if err := p.apply(hdr, abs, tr); err != nil {
+			failed++
+			p.log.Warn("persist: path not restored", "path", "/"+rel, "error", err)
+			continue
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			dirs = append(dirs, dirTime{abs, hdr.ModTime})
+		}
+	}
+	for _, name := range deleted {
+		if rel, ok := cleanRel(name); ok && !p.skipped(rel) {
+			if err := os.RemoveAll(filepath.Join(p.root, rel)); err != nil {
+				failed++
+				p.log.Warn("persist: path not deleted", "path", "/"+rel, "error", err)
+			}
+		}
+	}
+	// Directory times last: writing into a directory moves its own.
+	for _, dir := range slices.Backward(dirs) {
+		_ = os.Chtimes(dir.abs, dir.mtime, dir.mtime)
+	}
+	if failed > 0 {
+		p.log.Warn("persist: restore incomplete", "failed", failed)
+	}
+	return nil
+}
+
+func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader) error {
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return err
+	}
+	mode := hdr.FileInfo().Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	switch hdr.Typeflag {
+	case tar.TypeDir:
+		if info, err := os.Lstat(abs); err == nil && !info.IsDir() {
+			if err := os.Remove(abs); err != nil {
+				return err
+			}
+		}
+		if err := os.MkdirAll(abs, 0o755); err != nil {
+			return err
+		}
+		if err := os.Chmod(abs, mode); err != nil {
+			return err
+		}
+	case tar.TypeReg:
+		// Unlink, never overwrite in place: a running binary cannot be written
+		// (ETXTBSY), but its name can be replaced.
+		if err := removeExisting(abs); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(f, body)
+		closeErr := f.Close()
+		if err := errors.Join(copyErr, closeErr); err != nil {
+			return err
+		}
+		if err := os.Chmod(abs, mode); err != nil { // past the umask
+			return err
+		}
+	case tar.TypeSymlink:
+		if err := removeExisting(abs); err != nil {
+			return err
+		}
+		if err := os.Symlink(hdr.Linkname, abs); err != nil {
+			return err
+		}
+	default:
+		return nil
+	}
+	_ = os.Lchown(abs, hdr.Uid, hdr.Gid) // only root can give a file away
+	if hdr.Typeflag == tar.TypeReg {
+		_ = os.Chtimes(abs, hdr.ModTime, hdr.ModTime)
+	}
+	return nil
+}
+
+func removeExisting(abs string) error {
+	info, err := os.Lstat(abs)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return os.RemoveAll(abs)
+	}
+	return os.Remove(abs)
+}
+
+// cleanRel turns an archive name into a root-relative path, refusing any that
+// would leave the root.
+func cleanRel(name string) (string, bool) {
+	rel := path.Clean(strings.TrimPrefix(name, "/"))
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || name == "" {
+		return "", false
+	}
+	return rel, true
+}
+
+func envInt(key string, fallback int64) (int64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	var n int64
+	if _, err := fmt.Sscan(v, &n); err != nil || n < 0 {
+		return 0, fmt.Errorf("%s: want a non-negative integer, got %q", key, v)
+	}
+	return n, nil
+}
