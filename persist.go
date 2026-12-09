@@ -651,6 +651,11 @@ func (p *persister) extract(src io.Reader) error {
 	// Directory modes and times last: a directory stays writable while its
 	// entries are restored, and writing into one moves its time.
 	for _, dir := range slices.Backward(dirs) {
+		// A later entry may have replaced the directory with a symlink; Chmod
+		// and Chtimes would follow it.
+		if info, err := os.Lstat(dir.abs); err != nil || !info.IsDir() {
+			continue
+		}
 		if err := os.Chmod(dir.abs, dir.mode); err != nil {
 			p.log.Warn("persist: directory mode not restored", "path", dir.abs, "error", err)
 		}

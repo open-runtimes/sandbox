@@ -488,6 +488,36 @@ func TestPersist_RestoreNeverWritesOrDeletesThroughSymlinks(t *testing.T) {
 	}
 }
 
+func TestPersist_DirectoryMetadataNeverFollowsAReplacingSymlink(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	target := filepath.Join(parent, "target")
+	if err := os.Mkdir(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(parent, "root")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	buf := archiveOf(t, "",
+		&tar.Header{Name: "swap/", Typeflag: tar.TypeDir, Mode: 0o777},
+		&tar.Header{Name: "swap", Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777},
+	)
+
+	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
+	if err := p.extract(buf); err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o750 {
+		t.Fatalf("symlink target mode changed: got %o, want 750", info.Mode().Perm())
+	}
+}
+
 func TestPersist_RestoresIntoReadOnlyDirectories(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
