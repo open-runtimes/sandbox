@@ -586,11 +586,12 @@ func (p *persister) extract(src io.Reader) error {
 		return fmt.Errorf("open archive: %w", err)
 	}
 	tr := tar.NewReader(gz)
-	type dirTime struct {
+	type dirState struct {
 		abs   string
+		mode  fs.FileMode
 		mtime time.Time
 	}
-	var dirs []dirTime
+	var dirs []dirState
 	var deleted []string
 	failed := 0
 	for {
@@ -617,25 +618,42 @@ func (p *persister) extract(src io.Reader) error {
 		if abs == p.self {
 			continue
 		}
+		if err := p.underSymlink(rel); err != nil {
+			failed++
+			p.log.Warn("persist: path not restored", "path", "/"+rel, "error", err)
+			continue
+		}
 		if err := p.apply(hdr, abs, tr); err != nil {
 			failed++
 			p.log.Warn("persist: path not restored", "path", "/"+rel, "error", err)
 			continue
 		}
 		if hdr.Typeflag == tar.TypeDir {
-			dirs = append(dirs, dirTime{abs, hdr.ModTime})
+			dirs = append(dirs, dirState{abs, archiveMode(hdr), hdr.ModTime})
 		}
 	}
 	for _, name := range deleted {
-		if rel, ok := cleanRel(name); ok && !p.skipped(rel) {
-			if err := os.RemoveAll(filepath.Join(p.root, rel)); err != nil {
-				failed++
-				p.log.Warn("persist: path not deleted", "path", "/"+rel, "error", err)
-			}
+		rel, ok := cleanRel(name)
+		if !ok || p.skipped(rel) {
+			continue
+		}
+		// RemoveAll never follows the final name, but it resolves the ones
+		// before it: a symlink there would delete outside the root.
+		err := p.underSymlink(rel)
+		if err == nil {
+			err = os.RemoveAll(filepath.Join(p.root, rel))
+		}
+		if err != nil {
+			failed++
+			p.log.Warn("persist: path not deleted", "path", "/"+rel, "error", err)
 		}
 	}
-	// Directory times last: writing into a directory moves its own.
+	// Directory modes and times last: a directory stays writable while its
+	// entries are restored, and writing into one moves its time.
 	for _, dir := range slices.Backward(dirs) {
+		if err := os.Chmod(dir.abs, dir.mode); err != nil {
+			p.log.Warn("persist: directory mode not restored", "path", dir.abs, "error", err)
+		}
 		_ = os.Chtimes(dir.abs, dir.mtime, dir.mtime)
 	}
 	if failed > 0 {
@@ -648,7 +666,7 @@ func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader) error {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
-	mode := hdr.FileInfo().Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	mode := archiveMode(hdr)
 	switch hdr.Typeflag {
 	case tar.TypeDir:
 		if info, err := os.Lstat(abs); err == nil && !info.IsDir() {
@@ -659,7 +677,9 @@ func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader) error {
 		if err := os.MkdirAll(abs, 0o755); err != nil {
 			return err
 		}
-		if err := os.Chmod(abs, mode); err != nil {
+		// Owner-writable until extract has restored what is inside; its own
+		// mode is set after.
+		if err := os.Chmod(abs, mode|0o700); err != nil {
 			return err
 		}
 	case tar.TypeReg:
@@ -693,6 +713,34 @@ func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader) error {
 	_ = os.Lchown(abs, hdr.Uid, hdr.Gid) // only root can give a file away
 	if hdr.Typeflag == tar.TypeReg {
 		_ = os.Chtimes(abs, hdr.ModTime, hdr.ModTime)
+	}
+	return nil
+}
+
+// archiveMode is the permission and special bits an entry restores with.
+func archiveMode(hdr *tar.Header) fs.FileMode {
+	return hdr.FileInfo().Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+}
+
+// underSymlink refuses a path whose parent directories include a symlink. The
+// capture walks without following links, so its names never pass through one;
+// a link there now (in the image, or restored earlier from the same archive)
+// would send a write or a delete somewhere else.
+func (p *persister) underSymlink(rel string) error {
+	dir := p.root
+	parts := strings.Split(rel, "/")
+	for _, part := range parts[:len(parts)-1] {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("parent %s is a symlink", dir)
+		}
 	}
 	return nil
 }

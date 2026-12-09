@@ -430,6 +430,90 @@ func TestPersist_RestoreRefusesPathsOutsideTheRoot(t *testing.T) {
 	}
 }
 
+// archiveOf builds a capture from tar entries, with an optional deletion list.
+func archiveOf(t *testing.T, deleted string, headers ...*tar.Header) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, hdr := range headers {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Size > 0 {
+			_, _ = tw.Write(bytes.Repeat([]byte("x"), int(hdr.Size)))
+		}
+	}
+	if deleted != "" {
+		_ = tw.WriteHeader(&tar.Header{Name: deletedName, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(deleted))})
+		_, _ = tw.Write([]byte(deleted))
+	}
+	_ = tw.Close()
+	_ = gz.Close()
+	return &buf
+}
+
+func TestPersist_RestoreNeverWritesOrDeletesThroughSymlinks(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	outside := filepath.Join(parent, "outside")
+	writeFile(t, outside, "victim", "keep\n")
+	root := filepath.Join(parent, "root")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A link already in the image, and one the archive itself restores.
+	if err := os.Symlink(outside, filepath.Join(root, "image-link")); err != nil {
+		t.Fatal(err)
+	}
+	buf := archiveOf(t, "image-link/victim\narchive-link/victim",
+		&tar.Header{Name: "archive-link", Typeflag: tar.TypeSymlink, Linkname: outside, Mode: 0o777},
+		&tar.Header{Name: "archive-link/planted", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1},
+		&tar.Header{Name: "image-link/planted", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1},
+	)
+
+	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
+	if err := p.extract(buf); err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+
+	if !exists(outside, "victim") {
+		t.Fatal("a deletion followed a symlink out of the root")
+	}
+	if exists(outside, "planted") {
+		t.Fatal("a write followed a symlink out of the root")
+	}
+	if target, err := os.Readlink(filepath.Join(root, "archive-link")); err != nil || target != outside {
+		t.Fatalf("the symlink itself should be restored: %q, %v", target, err)
+	}
+}
+
+func TestPersist_RestoresIntoReadOnlyDirectories(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	buf := archiveOf(t, "",
+		&tar.Header{Name: "locked/", Typeflag: tar.TypeDir, Mode: 0o555},
+		&tar.Header{Name: "locked/file", Typeflag: tar.TypeReg, Mode: 0o644, Size: 3},
+	)
+
+	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
+	if err := p.extract(buf); err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+
+	if got := readFile(t, root, "locked/file"); got != "xxx" {
+		t.Fatalf("file in a read-only directory: got %q", got)
+	}
+	info, err := os.Stat(filepath.Join(root, "locked"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o555 {
+		t.Fatalf("directory mode: got %o, want 555", info.Mode().Perm())
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "locked"), 0o755) })
+}
+
 func TestPersist_NeverCapturesItsOwnArchive(t *testing.T) {
 	t.Parallel()
 	store := newFakeStore(t)
