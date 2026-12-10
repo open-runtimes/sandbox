@@ -1,12 +1,13 @@
 package main
 
 import (
-	"context"
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -344,5 +345,47 @@ func TestOutputKeepsTheTail(t *testing.T) {
 	}
 	if c := o.read(maxOutput + 10); len(c.Data) != 0 || c.From != maxOutput+2 {
 		t.Fatalf("read past the end = %d bytes from %d, want none from %d", len(c.Data), c.From, maxOutput+2)
+	}
+}
+
+func TestTerminalShell(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("terminals are only supported on linux")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		terminal string
+		want     string
+	}{
+		{name: "bash when installed", terminal: "", want: "SHELL_IS_BASH"},
+		{name: "override", terminal: "/bin/sh", want: "SHELL_IS_SH"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			handler := newServer(t.TempDir(), "/bin/sh", nil)
+			handler.terminal = c.terminal
+			srv := httptest.NewServer(handler)
+			t.Cleanup(srv.Close)
+
+			p := start(t, srv, `{"pty": true}`)
+			t.Cleanup(func() { kill(t, srv, p.ID) })
+			// BASH_VERSION is set only inside bash; the quotes keep the echoed
+			// input from matching.
+			request(t, srv, http.MethodPost, "/processes/"+p.ID+"/input", `[ -n "$BASH_VERSION" ] && echo SHELL_IS_"BASH" || echo SHELL_IS_"SH"`+"\n")
+			readUntil(t, srv, p.ID, c.want)
+		})
+	}
+
+	// Unset, it finds bash on the PATH.
+	handler := newServer(t.TempDir(), "/bin/sh", nil)
+	if got := handler.terminalShell(); got != bash {
+		t.Fatalf("terminalShell() = %q, want %q", got, bash)
 	}
 }

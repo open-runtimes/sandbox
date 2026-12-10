@@ -88,7 +88,9 @@ stdout and stderr are kept as one output, in the order written, and the last
 A terminal is a process started with `"pty": true`: it runs on a
 pseudo-terminal of `cols` by `rows` (default 80 by 24, at most 1000), as its
 own session, so job control, `^C` and resize work as they would over SSH.
-Without a `command` it is an interactive `$SANDBOX_SHELL`. Keystrokes go to
+Without a `command` it is an interactive shell: `$SANDBOX_TERMINAL_SHELL` when
+set, else `bash` when it is on the `PATH`, else `$SANDBOX_SHELL`. Commands keep
+running through `$SANDBOX_SHELL`. Keystrokes go to
 `/input`, the screen comes back from `/output`, and `/size` delivers
 `SIGWINCH`. `TERM` defaults to `xterm-256color`. Terminals need Linux.
 
@@ -174,7 +176,8 @@ bucket. Without `s3:ListBucket` a first run gets `403`, which fails the start.
 | --- | --- | --- |
 | `SANDBOX_WORKSPACE` | `/workspace` | working directory for exec, root for `/files` |
 | `SANDBOX_PORT` | `3000` | listen port |
-| `SANDBOX_SHELL` | `/bin/sh` | shell commands, processes and terminals run through |
+| `SANDBOX_SHELL` | `/bin/sh` | shell commands and processes run through |
+| `SANDBOX_TERMINAL_SHELL` | — | shell a terminal without a `command` opens; unset, `bash` when it is on the `PATH`, else `SANDBOX_SHELL` |
 | `SANDBOX_PERSIST_ENDPOINT` | — | turns on [persistence](#persistence): the base URL of the sidecar's persist routes |
 | `SANDBOX_PERSIST_INTERVAL` | `5m` | how often a persistent sandbox captures in the background; `0` turns it off |
 | `SANDBOX_PERSIST_MAX_BYTES` | `0` | largest capture, compressed; `0` is no limit |

@@ -8,6 +8,9 @@ import (
 type server struct {
 	workspace string
 	shell     string
+	// terminal overrides the shell a bare terminal opens; empty picks bash
+	// when the image has it, else shell.
+	terminal string
 	// seat serializes /execute: one sandbox is one seat, and concurrent execs
 	// would race on a shared filesystem. A busy sandbox answers 409.
 	seat      chan struct{}
