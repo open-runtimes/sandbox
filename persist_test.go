@@ -378,22 +378,27 @@ func TestPersist_ResumedSessionUploadsWhatChangedSinceRestore(t *testing.T) {
 	t.Parallel()
 	for name, change := range map[string]func(t *testing.T, root string){
 		"modified": func(t *testing.T, root string) {
+			t.Helper()
 			writeFile(t, root, "workspace/app/main.py", "print('bye')\n")
 		},
 		"created": func(t *testing.T, root string) {
+			t.Helper()
 			writeFile(t, root, "workspace/app/new.py", "")
 		},
 		"deleted": func(t *testing.T, root string) {
+			t.Helper()
 			if err := os.Remove(filepath.Join(root, "workspace/app/util.py")); err != nil {
 				t.Fatal(err)
 			}
 		},
 		"image path deleted": func(t *testing.T, root string) {
+			t.Helper()
 			if err := os.Remove(filepath.Join(root, "usr/share/doc/readme")); err != nil {
 				t.Fatal(err)
 			}
 		},
 		"chmod": func(t *testing.T, root string) {
+			t.Helper()
 			if err := os.Chmod(filepath.Join(root, "workspace/app/main.py"), 0o600); err != nil {
 				t.Fatal(err)
 			}
