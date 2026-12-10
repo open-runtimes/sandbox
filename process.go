@@ -150,7 +150,7 @@ func (s *server) spawn(ctx context.Context, id string, req startRequest) (*proce
 	if req.Command == "" {
 		// A bare terminal is an interactive shell: on a tty, with no -c, it
 		// prompts and reads commands from the terminal.
-		cmd = exec.CommandContext(ctx, s.shell)
+		cmd = exec.CommandContext(ctx, s.terminalShell())
 	} else {
 		cmd = exec.CommandContext(ctx, s.shell, "-c", req.Command)
 	}
@@ -191,6 +191,22 @@ func (s *server) spawn(ctx context.Context, id string, req startRequest) (*proce
 	}()
 
 	return p, nil
+}
+
+// terminalShell is the shell a bare terminal opens: SANDBOX_TERMINAL_SHELL
+// when set, else bash when the image has it (history, completion and line
+// editing that sh lacks), else the shell commands run through. It is looked up
+// on each start, so bash installed in a running sandbox is picked up by the
+// next terminal. Commands keep running through the shell, so scripts see the
+// same sh whether or not bash is there.
+func (s *server) terminalShell() string {
+	if s.terminal != "" {
+		return s.terminal
+	}
+	if bash, err := exec.LookPath("bash"); err == nil {
+		return bash
+	}
+	return s.shell
 }
 
 func (s *server) spawnTerminal(p *process, cols, rows int) error {

@@ -47,9 +47,12 @@ func main() {
 		go persist.loop(ctx, interval)
 	}
 
+	handler := newServer(workspace, env("SANDBOX_SHELL", "/bin/sh"), persist)
+	handler.terminal = env("SANDBOX_TERMINAL_SHELL", "")
+
 	srv := &http.Server{
 		Addr:              ":" + env("SANDBOX_PORT", "3000"),
-		Handler:           newServer(workspace, env("SANDBOX_SHELL", "/bin/sh"), persist),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
