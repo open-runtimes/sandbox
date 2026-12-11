@@ -398,7 +398,7 @@ func (p *persister) plan() (*plan, error) {
 		return nil, err
 	}
 	for rel := range p.image {
-		if !seen[rel] && !p.deletedAncestor(rel, seen) {
+		if !seen[rel] && !p.deletedAncestor(rel, seen) && !p.present(rel) {
 			out.deleted = append(out.deleted, rel)
 		}
 	}
@@ -420,6 +420,14 @@ func (p *persister) deletedAncestor(rel string, seen map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// present reports whether a path the walk did not keep is still there: the
+// listing takes each type from its directory entry, so a path it kept can be
+// one the walk drops by its full mode, and that is no deletion.
+func (p *persister) present(rel string) bool {
+	_, err := os.Lstat(filepath.Join(p.root, filepath.FromSlash(rel)))
+	return err == nil
 }
 
 func writeDigest(h io.Writer, rel string, e fileState) {

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -366,6 +367,9 @@ func resumedSession(t *testing.T) (*persister, string, *fakeStore) {
 // back. Start lists the image by name, so no stat taken there could catch it.
 func TestPersist_CapturesAChangeThatHidesItsModificationTime(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux has a change time; elsewhere the modification time stands in for it")
+	}
 	store := newFakeStore(t)
 	root := image(t)
 	p := testPersister(t, root, store)
