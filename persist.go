@@ -422,12 +422,14 @@ func (p *persister) deletedAncestor(rel string, seen map[string]bool) bool {
 	return false
 }
 
-// present reports whether a path the walk did not keep is still there: the
-// listing takes each type from its directory entry, so a path it kept can be
-// one the walk drops by its full mode, and that is no deletion.
+// present reports whether a path the walk did not keep is still the one the
+// image had: the listing takes each type from its directory entry, so it can
+// keep a special file the walk drops by its full mode, and that is no
+// deletion. A node made since start, such as a fifo put over an image file,
+// replaced the image's path, and that is one.
 func (p *persister) present(rel string) bool {
-	_, err := os.Lstat(filepath.Join(p.root, filepath.FromSlash(rel)))
-	return err == nil
+	info, err := os.Lstat(filepath.Join(p.root, filepath.FromSlash(rel)))
+	return err == nil && statOf(info).ctime < p.since
 }
 
 func writeDigest(h io.Writer, rel string, e fileState) {
