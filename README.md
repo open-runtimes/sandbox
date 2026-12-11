@@ -161,6 +161,15 @@ processes start again on resume.
    A delta names the base it builds on, so one left over an older base is
    never applied. When a delta would be half the base or more, the capture
    uploads a new base instead.
+5. **Tracking.** On Linux the listing at start also puts an inotify watch on
+   every directory, so a capture checks only the paths written since the last
+   one instead of walking the whole filesystem (under gVisor, a walk of 75k
+   paths takes tens of seconds at the sandbox's CPU limit; the tracked plan
+   takes milliseconds). Mount points are still walked, since a mount hides
+   writes beneath it. A capture walks in full when an event was lost, a
+   directory could not be watched, a changed file has another name (a hard
+   link) the tracker did not see written, or the last full walk is over 30
+   minutes old, and a walk re-seeds the tracker.
 
 It is done from inside the sandbox because under gVisor the root filesystem's
 writes live in the sandbox's own overlay, which the host cannot read as files.

@@ -170,7 +170,7 @@ func postPersist(t *testing.T, srv *httptest.Server) *http.Response {
 
 func testPersister(t *testing.T, root string, store *fakeStore) *persister {
 	t.Helper()
-	return &persister{
+	p := &persister{
 		endpoint: store.srv.URL + "/persist",
 		root:     root,
 		skip:     defaultSkip(),
@@ -178,6 +178,8 @@ func testPersister(t *testing.T, root string, store *fakeStore) *persister {
 		client:   store.srv.Client(),
 		log:      slog.New(slog.DiscardHandler),
 	}
+	t.Cleanup(func() { p.track.close() })
+	return p
 }
 
 // image lays down what a sandbox image contains.

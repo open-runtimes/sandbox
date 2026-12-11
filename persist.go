@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +46,14 @@ import (
 // program can set it back. Paths the image had and the sandbox lacks are
 // deletions. So start needs only the image's path names, a directory listing
 // per directory, and not a stat of every file.
+//
+// On Linux the start listing also watches every directory with inotify (see
+// track_linux.go), so a capture judges only the paths written since the last
+// one, plus the mounts, which inotify on the root does not see, instead of
+// lstat-ing every path. It judges them by the same rules and digest as the
+// walk. A lost event, a directory that could not be watched, or a full walk
+// older than fullWalkEvery makes the capture walk instead, and a walk seeds
+// the tracker again.
 //
 // A capture is the whole writable filesystem relative to the image: new and
 // changed files, directories and symlinks, plus a list of the image's paths
@@ -117,6 +127,15 @@ type persister struct {
 
 	image map[string]bool // the image's paths, root-relative, as start found them
 	since int64           // change time, in nanoseconds, from which a path counts as changed
+
+	// track records what the sandbox writes, so a capture stats those paths
+	// instead of walking the image; nil where inotify is unavailable.
+	track *tracker
+	// volatile are the mounts a tracked capture still walks: volumes other
+	// containers of the pod can write to, unseen by inotify in here.
+	volatile []string
+	walkedAt time.Time           // the last full walk, or start
+	aside    map[string]struct{} // what the current plan took from track
 
 	mu         sync.Mutex // one capture at a time
 	lastDigest uint64
@@ -221,12 +240,22 @@ func (p *persister) start(ctx context.Context) error {
 		return fmt.Errorf("read filesystem clock: %w", err)
 	}
 	p.since = since
+	if track, err := newTracker(p.root, p.untracked); err == nil {
+		p.track = track
+		go track.run()
+	} else {
+		p.log.Info("persist: changes not tracked, every capture walks", "error", err)
+	}
 	image, err := p.list()
 	if err != nil {
 		return fmt.Errorf("list image: %w", err)
 	}
 	p.image = image
-	p.log.Info("persist image listed", "paths", len(image), "millis", time.Since(began).Milliseconds())
+	p.track.started()
+	p.walkedAt = time.Now()
+	p.volatile = p.mounts()
+	p.log.Info("persist image listed", "paths", len(image), "tracked", p.track.usable(),
+		"volatile", p.volatile, "millis", time.Since(began).Milliseconds())
 
 	began = time.Now()
 	deltaURL, err := p.presign(ctx, http.MethodGet, deltaObject)
@@ -419,7 +448,7 @@ func (p *persister) skipped(rel string) bool {
 // lstat. Unreadable directories are skipped: the sandbox could not have
 // changed what it cannot read.
 func (p *persister) walk(visit func(rel string, info fs.FileInfo) error) error {
-	return p.entries(func(rel string, d fs.DirEntry) error {
+	return p.entries(".", func(rel string, d fs.DirEntry) error {
 		info, err := d.Info()
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil // gone since it was listed
@@ -442,22 +471,31 @@ func keptType(mode fs.FileMode) bool {
 
 // list returns the capturable paths under the root by name alone: one
 // directory read per directory, and no stat per file.
+//
+// With a tracker, it watches every directory it lists: start lists before the
+// restore and before anything in the sandbox runs, so from then on every write
+// is seen.
 func (p *persister) list() (map[string]bool, error) {
 	paths := map[string]bool{}
-	err := p.entries(func(rel string, d fs.DirEntry) error {
+	if p.track != nil {
+		p.track.watch(".")
+	}
+	err := p.entries(".", func(rel string, d fs.DirEntry) error {
 		if keptType(d.Type()) {
 			paths[rel] = true
+			if p.track != nil && d.IsDir() {
+				p.track.watch(rel)
+			}
 		}
 		return nil
 	})
 	return paths, err
 }
 
-// entries visits every capturable path under the root, relative to it, as
-// its directory listed it.
-func (p *persister) entries(visit func(rel string, d fs.DirEntry) error) error {
-	tmp := filepath.Clean(p.tmpDir)
-	return filepath.WalkDir(p.root, func(abs string, d fs.DirEntry, err error) error {
+// entries visits every capturable path under the root-relative directory
+// from, relative to the root, as its directory listed it.
+func (p *persister) entries(from string, visit func(rel string, d fs.DirEntry) error) error {
+	return filepath.WalkDir(filepath.Join(p.root, filepath.FromSlash(from)), func(abs string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(p.root, abs)
 		if relErr != nil {
 			return relErr
@@ -475,19 +513,32 @@ func (p *persister) entries(visit func(rel string, d fs.DirEntry) error) error {
 		if rel == "." {
 			return nil
 		}
-		if p.skipped(rel) || abs == p.self {
+		if p.untracked(rel) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if filepath.Dir(abs) == tmp {
-			if ok, _ := filepath.Match(tempPattern, d.Name()); ok {
-				return nil
-			}
-		}
 		return visit(rel, d)
 	})
+}
+
+// untracked reports whether a root-relative path is never captured: a
+// skipped path, this binary, or a capture's own temporary file.
+func (p *persister) untracked(rel string) bool {
+	if p.skipped(rel) || isMarker(rel) {
+		return true
+	}
+	abs := filepath.Join(p.root, filepath.FromSlash(rel))
+	if abs == p.self {
+		return true
+	}
+	if filepath.Dir(abs) == filepath.Clean(p.tmpDir) {
+		if ok, _ := filepath.Match(tempPattern, path.Base(rel)); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *persister) stat(rel string, info fs.FileInfo) fileState {
@@ -511,7 +562,95 @@ type plan struct {
 // is at or after the threshold, or when neither the image nor the base has
 // it. A deletion is a path the image or the base has and the walk did not
 // find, listed only where its parent is still there.
-func (p *persister) plan(b *base) (*plan, error) {
+// syncPrefix names the tracker's sync markers, made and removed at the root.
+// A marker is the prefix and 32 random hex digits, so no path a program
+// writes is mistaken for one.
+const syncPrefix = ".sandbox-persist-sync-"
+
+// newMarker names a new sync marker.
+func newMarker() string {
+	id := make([]byte, 16)
+	_, _ = rand.Read(id) // never fails on Linux
+	return syncPrefix + hex.EncodeToString(id)
+}
+
+// isMarker reports whether rel is a sync marker at the root.
+func isMarker(rel string) bool {
+	id, ok := strings.CutPrefix(rel, syncPrefix)
+	if !ok || len(id) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+// inode identifies a file across the filesystems under the root.
+type inode struct{ dev, ino uint64 }
+
+// errUnseenLinks is a tracked plan finding a changed file with a name the
+// tracker did not see written: only a walk finds that name.
+var errUnseenLinks = errors.New("changed file has names the tracker did not see")
+
+// fullWalkEvery bounds how long captures trust the tracker alone. A file
+// written only through a shared mapping and never closed raises no event; a
+// full walk this often still finds it.
+const fullWalkEvery = 30 * time.Minute
+
+// plan finds what a capture writes: by the paths the tracker saw written
+// when it has seen every write, otherwise by walking the whole root. b is the
+// base a delta builds on, nil for a full capture.
+func (p *persister) plan(b *base) (*plan, bool, error) {
+	p.settle(false)
+	aside, lost := p.track.take()
+	p.aside = aside
+	if p.track.usable() && time.Since(p.walkedAt) < fullWalkEvery {
+		out, err := p.planTracked(b, aside)
+		if !errors.Is(err, errUnseenLinks) {
+			return out, true, err
+		}
+	}
+	out, err := p.planWalk(b)
+	if err == nil {
+		p.walkedAt = time.Now()
+		if p.track.reseed(lost, out) {
+			p.aside = nil
+		}
+	}
+	return out, false, err
+}
+
+// settle ends the current plan's hold on what it took from the tracker:
+// rebased, a new base holds it and it is dropped; otherwise it goes back for
+// the next plan.
+func (p *persister) settle(rebased bool) {
+	if rebased {
+		p.track.rebase()
+	} else if p.aside != nil {
+		p.track.giveBack(p.aside)
+	}
+	p.aside = nil
+}
+
+// known returns the paths a plan over b compares by change time, and the
+// change time from which they count as changed.
+func (p *persister) known(b *base) (map[string]bool, int64) {
+	if b == nil {
+		return p.image, p.since
+	}
+	known := make(map[string]bool, len(p.image)+len(b.paths))
+	for rel := range p.image {
+		if !b.gone(rel) {
+			known[rel] = true
+		}
+	}
+	for rel := range b.paths {
+		known[rel] = true
+	}
+	return known, b.since
+}
+
+// planWalk plans by walking the whole root.
+func (p *persister) planWalk(b *base) (*plan, error) {
 	since, known := p.since, p.image
 	if b != nil {
 		since = b.since
@@ -543,7 +682,7 @@ func (p *persister) plan(b *base) (*plan, error) {
 		return nil, err
 	}
 	for rel := range known {
-		if !seen[rel] && !deletedAncestor(rel, known, seen) && !p.present(rel, since) {
+		if !seen[rel] && !deletedAncestor(rel, known, func(dir string) bool { return seen[dir] }) && !p.present(rel, since) {
 			out.deleted = append(out.deleted, rel)
 		}
 	}
@@ -558,13 +697,186 @@ func (p *persister) plan(b *base) (*plan, error) {
 // deletedAncestor reports whether a deleted path lies under a known directory
 // that was deleted too, which already covers it: only the topmost deleted path
 // is listed.
-func deletedAncestor(rel string, known, seen map[string]bool) bool {
+func deletedAncestor(rel string, known map[string]bool, seen func(dir string) bool) bool {
 	for dir := path.Dir(rel); dir != "."; dir = path.Dir(dir) {
-		if known[dir] && !seen[dir] {
+		if known[dir] && !seen(dir) {
 			return true
 		}
 	}
 	return false
+}
+
+// planTracked plans from the paths the tracker holds instead of a walk: the
+// ones written since start or the last full walk (taken), the ones that walk
+// found changed, and for a full capture what the base holds. Each is judged
+// as the walk would judge it, in the walk's order, so the plan, and its
+// digest, are the walk's. Volatile mounts are walked whole.
+func (p *persister) planTracked(b *base, taken map[string]struct{}) (*plan, error) {
+	known, since := p.known(b)
+	cand := p.track.carriedPaths()
+	if cand == nil {
+		cand = map[string]struct{}{}
+	}
+	for rel := range taken {
+		cand[rel] = struct{}{}
+	}
+	if b == nil && p.base != nil {
+		for rel := range p.base.paths {
+			cand[rel] = struct{}{}
+		}
+		for rel := range p.base.deleted {
+			cand[rel] = struct{}{}
+		}
+	}
+	for _, rel := range p.restoredPaths {
+		cand[rel] = struct{}{}
+	}
+	for _, rel := range p.restoredDeleted {
+		cand[rel] = struct{}{}
+	}
+	for _, from := range p.volatile {
+		cand[from] = struct{}{}
+		err := p.entries(from, func(rel string, _ fs.DirEntry) error {
+			cand[rel] = struct{}{}
+			return nil
+		})
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
+	order := make([]string, 0, len(cand))
+	for rel := range cand {
+		if rel != "." && rel != "" && !p.untracked(rel) {
+			order = append(order, rel)
+		}
+	}
+	// The walk's order: parents first, siblings by name.
+	slices.SortFunc(order, func(a, b string) int {
+		return strings.Compare(strings.ReplaceAll(a, "/", "\x00"), strings.ReplaceAll(b, "/", "\x00"))
+	})
+
+	dirs := map[string]bool{".": true}
+	var isDir func(rel string) bool
+	isDir = func(rel string) bool {
+		if ok, done := dirs[rel]; done {
+			return ok
+		}
+		ok := false
+		if isDir(path.Dir(rel)) && !p.untracked(rel) {
+			info, err := os.Lstat(filepath.Join(p.root, filepath.FromSlash(rel)))
+			ok = err == nil && info.IsDir()
+		}
+		dirs[rel] = ok
+		return ok
+	}
+
+	out := &plan{}
+	h := fnv.New64a()
+	var missing []string
+	// names counts the candidates naming each multiply linked inode, and
+	// linked holds the changed ones: a write through one name raises no
+	// event for the others, so every name must be a candidate.
+	names := map[inode]uint64{}
+	linked := map[inode]uint64{}
+	for _, rel := range order {
+		var info fs.FileInfo
+		if isDir(path.Dir(rel)) {
+			if got, err := os.Lstat(filepath.Join(p.root, filepath.FromSlash(rel))); err == nil && keptType(got.Mode()) {
+				info = got
+			}
+		}
+		if info == nil {
+			if known[rel] {
+				missing = append(missing, rel)
+			}
+			continue
+		}
+		ino, nlink := linksOf(info)
+		if nlink > 1 && !info.IsDir() {
+			names[ino]++
+		}
+		cur := p.stat(rel, info)
+		if cur.ctime < since && (p.image[rel] || (b != nil && b.paths[rel])) {
+			continue
+		}
+		if nlink > 1 && !info.IsDir() {
+			linked[ino] = nlink
+		}
+		out.changed = append(out.changed, rel)
+		out.states = append(out.states, cur)
+		writeDigest(h, rel, cur)
+	}
+	for ino, nlink := range linked {
+		if names[ino] < nlink {
+			return nil, errUnseenLinks
+		}
+	}
+	for _, rel := range missing {
+		if !deletedAncestor(rel, known, isDir) && !p.present(rel, since) {
+			out.deleted = append(out.deleted, rel)
+		}
+	}
+	slices.Sort(out.deleted)
+	for _, rel := range out.deleted {
+		_, _ = h.Write([]byte("\x00deleted\x00" + rel))
+	}
+	out.digest = h.Sum64()
+	return out, nil
+}
+
+// mounts returns the volumes under the root a tracked capture walks whole:
+// every mount but the root's own and the skipped ones. Only the real root has
+// mounts to read.
+func (p *persister) mounts() []string {
+	if p.root != "/" {
+		return nil
+	}
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		rel := strings.Trim(unescapeMount(fields[4]), "/")
+		if rel == "" || p.untracked(rel) || slices.Contains(out, rel) {
+			continue
+		}
+		out = append(out, rel)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// unescapeMount undoes mountinfo's octal escapes (\040 for a space).
+func unescapeMount(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			n := 0
+			valid := true
+			for _, c := range s[i+1 : i+4] {
+				if c < '0' || c > '7' {
+					valid = false
+					break
+				}
+				n = n*8 + int(c-'0')
+			}
+			if valid {
+				b.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // present reports whether a path the walk did not keep is still the one
@@ -597,6 +909,7 @@ func writeDigest(h io.Writer, rel string, e fileState) {
 func (p *persister) capture(ctx context.Context) (*Saved, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.settle(false)
 
 	if p.deltas && p.base != nil {
 		saved, err := p.captureDelta(ctx)
@@ -613,7 +926,7 @@ func (p *persister) capture(ctx context.Context) (*Saved, error) {
 func (p *persister) captureDelta(ctx context.Context) (*Saved, error) {
 	b := p.base
 	began := time.Now()
-	plan, err := p.plan(b)
+	plan, tracked, err := p.plan(b)
 	if err != nil {
 		return nil, fmt.Errorf("walk: %w", err)
 	}
@@ -654,7 +967,7 @@ func (p *persister) captureDelta(ctx context.Context) (*Saved, error) {
 		return nil, err
 	}
 	b.delta, b.deltaDigest = &Saved{ETag: etag, Size: size}, plan.digest
-	p.log.Info("persist captured", "delta", true, "changed", len(plan.changed), "deleted", len(plan.deleted),
+	p.log.Info("persist captured", "delta", true, "tracked", tracked, "changed", len(plan.changed), "deleted", len(plan.deleted),
 		"size", size, "baseSize", b.saved.Size,
 		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
 		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
@@ -670,7 +983,7 @@ func (p *persister) captureFull(ctx context.Context) (*Saved, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read filesystem clock: %w", err)
 	}
-	plan, err := p.plan(nil)
+	plan, tracked, err := p.plan(nil)
 	if err != nil {
 		return nil, fmt.Errorf("walk: %w", err)
 	}
@@ -697,7 +1010,7 @@ func (p *persister) captureFull(ctx context.Context) (*Saved, error) {
 	}
 	saved := &Saved{ETag: etag, Size: size}
 	p.lastDigest, p.lastSaved = plan.digest, saved
-	p.log.Info("persist captured", "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size,
+	p.log.Info("persist captured", "tracked", tracked, "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size,
 		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
 		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
 	if !p.deltas {
@@ -707,6 +1020,9 @@ func (p *persister) captureFull(ctx context.Context) (*Saved, error) {
 		p.staleDelta = true
 	}
 	p.base = &base{saved: *saved, since: since, paths: set(plan.changed), deleted: set(plan.deleted)}
+	// What the plan took is in the new base now: a delta over it needs only
+	// what is written from here on, and a full capture reads the base's paths.
+	p.settle(true)
 	if p.staleDelta {
 		p.retireDelta(ctx)
 	}
