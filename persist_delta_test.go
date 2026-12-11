@@ -199,8 +199,18 @@ func TestPersist_LargeChangeMakesANewBaseAndRetiresTheDelta(t *testing.T) {
 	if _, err := p.capture(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if store.putCount() != 2 || store.deltaPutCount() != 1 {
-		t.Fatalf("large change: %d base and %d delta uploads, want 2 and 1", store.putCount(), store.deltaPutCount())
+	if store.putCount() != 2 || store.deltaPutCount() != 2 {
+		t.Fatalf("large change: %d base and %d delta uploads, want 2 and 2 (the old delta retired)",
+			store.putCount(), store.deltaPutCount())
+	}
+	if names, deleted := store.deltaArchived(t); !slices.Equal(names, []string{baseName}) || len(deleted) != 0 {
+		t.Errorf("retired delta holds %v, deletes %v", names, deleted)
+	}
+	if _, err := p.capture(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if store.putCount() != 2 || store.deltaPutCount() != 2 {
+		t.Fatalf("unchanged after a new base: %d base and %d delta uploads", store.putCount(), store.deltaPutCount())
 	}
 
 	resumed := image(t)
@@ -213,5 +223,37 @@ func TestPersist_LargeChangeMakesANewBaseAndRetiresTheDelta(t *testing.T) {
 	}
 	if got := readFile(t, resumed, "workspace/big.bin"); got != string(big) {
 		t.Error("big.bin is not the new base's")
+	}
+}
+
+// A resume that finds a delta over another base leaves it out, and its first
+// full capture retires it.
+func TestPersist_StaleDeltaIsLeftOutAndRetired(t *testing.T) {
+	t.Parallel()
+	p, root, store := deltaSession(t)
+	writeFile(t, root, "workspace/later.txt", "in the delta\n")
+	if _, err := p.capture(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	store.puts++ // the base is replaced from elsewhere: its ETag moves on
+	store.mu.Unlock()
+
+	resumed := image(t)
+	p2 := testPersister(t, resumed, store)
+	if err := p2.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if exists(resumed, "workspace/later.txt") {
+		t.Fatal("a delta over another base was applied")
+	}
+	big := make([]byte, 256<<10)
+	_, _ = rand.Read(big)
+	writeFile(t, resumed, "workspace/big.bin", string(big))
+	if _, err := p2.capture(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if names, _ := store.deltaArchived(t); !slices.Equal(names, []string{baseName}) {
+		t.Errorf("stale delta not retired: %v", names)
 	}
 }

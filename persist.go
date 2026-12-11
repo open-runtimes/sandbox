@@ -124,6 +124,9 @@ type persister struct {
 
 	deltas bool  // the sidecar serves a delta object
 	base   *base // the full capture deltas build on; nil until one is known
+	// staleDelta is a delta in storage over no base this session knows: one
+	// the restore left out, or one over a base a full capture replaced.
+	staleDelta bool
 
 	// What the last restore left, until the first capture compares against
 	// it: the paths it wrote, the state of those and of the directories above
@@ -261,6 +264,7 @@ func (p *persister) start(ctx context.Context) error {
 	switch {
 	case errors.Is(err, errStaleDelta):
 		delta, deltaDone = nil, &applied{}
+		p.staleDelta = true
 		p.log.Info("persist: delta builds on another base, left out")
 	case err != nil:
 		return fmt.Errorf("restore delta: %w", err)
@@ -689,13 +693,38 @@ func (p *persister) captureFull(ctx context.Context) (*Saved, error) {
 	}
 	saved := &Saved{ETag: etag, Size: size}
 	p.lastDigest, p.lastSaved = plan.digest, saved
-	if p.deltas {
-		p.base = &base{saved: *saved, since: since, paths: set(plan.changed), deleted: set(plan.deleted)}
-	}
 	p.log.Info("persist captured", "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size,
 		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
 		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
-	return saved, nil
+	if !p.deltas {
+		return saved, nil
+	}
+	if p.base != nil && p.base.delta != nil {
+		p.staleDelta = true
+	}
+	p.base = &base{saved: *saved, since: since, paths: set(plan.changed), deleted: set(plan.deleted)}
+	if p.staleDelta {
+		p.retireDelta(ctx)
+	}
+	return p.base.total(), nil
+}
+
+// retireDelta writes an empty delta over the new base where storage still
+// holds one over an older base. That one would never be applied again, but it
+// would go on taking space and count in the sandbox's storage. A failure is
+// only logged: the base is saved, and a stale delta is never applied.
+func (p *persister) retireDelta(ctx context.Context) {
+	empty := &plan{digest: fnv.New64a().Sum64()}
+	archive, size, err := p.archive(empty, p.base.saved.ETag)
+	if err == nil {
+		defer p.discard(archive)
+		var etag string
+		if etag, err = p.upload(ctx, archive, size, deltaObject); err == nil {
+			p.base.delta, p.base.deltaDigest, p.staleDelta = &Saved{ETag: etag, Size: size}, empty.digest, false
+			return
+		}
+	}
+	p.log.Warn("persist: old delta not retired", "error", err)
 }
 
 // archive writes a plan to a temporary file and returns it rewound, with its
