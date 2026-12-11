@@ -27,11 +27,17 @@ import (
 // Persistence keeps a sandbox's filesystem across stop and resume. When the
 // sandbox is started with SANDBOX_PERSIST_ENDPOINT, the server:
 //
-//  1. records what the image contains before anything runs (the baseline);
+//  1. lists the image's paths before anything runs, and notes the time;
 //  2. restores the sandbox's last capture over it, before it serves;
-//  3. captures what differs from the baseline on POST /persist, and every
+//  3. captures what changed since that time on POST /persist, and every
 //     interval in the background, as one gzipped tar uploaded over the
 //     previous one.
+//
+// A path changed when its change time is at or after the start: writing,
+// truncating, chmod, chown, utimes and a rename over all advance it, and no
+// program can set it back. Paths the image had and the sandbox lacks are
+// deletions. So start needs only the image's path names, a directory listing
+// per directory, and not a stat of every file.
 //
 // A capture is the whole writable filesystem relative to the image: new and
 // changed files, directories and symlinks, plus a list of the image's paths
@@ -90,7 +96,8 @@ type persister struct {
 	client   *http.Client
 	log      *slog.Logger
 
-	baseline map[string]fileState
+	image map[string]bool // the image's paths, root-relative, as start found them
+	since int64           // change time, in nanoseconds, from which a path counts as changed
 
 	mu         sync.Mutex // one capture at a time
 	lastDigest uint64
@@ -137,18 +144,23 @@ func newPersister(log *slog.Logger) (*persister, error) {
 	}, nil
 }
 
-// start records the baseline and restores the last capture. It must finish
+// start lists the image and restores the last capture. It must finish
 // before the sandbox serves: a sandbox that serves an empty filesystem after
 // a failed restore would overwrite its only capture with nothing on its next
 // save, so a failed restore fails the start.
 func (p *persister) start(ctx context.Context) error {
 	began := time.Now()
-	baseline, err := p.snapshot()
+	since, err := p.clock()
 	if err != nil {
-		return fmt.Errorf("record baseline: %w", err)
+		return fmt.Errorf("read filesystem clock: %w", err)
 	}
-	p.baseline = baseline
-	p.log.Info("persist baseline recorded", "paths", len(baseline), "millis", time.Since(began).Milliseconds())
+	p.since = since
+	image, err := p.list()
+	if err != nil {
+		return fmt.Errorf("list image: %w", err)
+	}
+	p.image = image
+	p.log.Info("persist image listed", "paths", len(image), "millis", time.Since(began).Milliseconds())
 
 	began = time.Now()
 	saved, done, err := p.restore(ctx)
@@ -178,6 +190,30 @@ func (p *persister) start(ctx context.Context) error {
 	p.log.Info("persist restored", "size", saved.Size, "paths", len(done.paths),
 		"millis", time.Since(began).Milliseconds(), "extractMillis", extracted.Milliseconds())
 	return nil
+}
+
+// clock returns the change time from which a path counts as changed. Nothing
+// in the sandbox has run yet, so everything with an earlier change time is as
+// the image left it. It is read from the filesystem, by stamping a file,
+// rather than from the system clock: a kernel stamps files from a coarse
+// clock that can trail the system clock by a tick, and a restore written in
+// that tick would otherwise read as the image's and never be captured again.
+// A path stamped in the same tick as the probe counts as changed: that costs a
+// few bytes, never a lost change.
+func (p *persister) clock() (int64, error) {
+	probe, err := os.CreateTemp(p.tmpDir, tempPattern)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = probe.Close()
+		_ = os.Remove(probe.Name())
+	}()
+	info, err := probe.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return statOf(info).ctime, nil
 }
 
 // unchangedSinceRestore reports whether a plan finds the filesystem exactly
@@ -256,6 +292,43 @@ func (p *persister) skipped(rel string) bool {
 // lstat. Unreadable directories are skipped: the sandbox could not have
 // changed what it cannot read.
 func (p *persister) walk(visit func(rel string, info fs.FileInfo) error) error {
+	return p.entries(func(rel string, d fs.DirEntry) error {
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // gone since it was listed
+		}
+		if err != nil {
+			return err
+		}
+		if !keptType(info.Mode()) {
+			return nil
+		}
+		return visit(rel, info)
+	})
+}
+
+// keptType reports whether a path of this type is a file to keep: fifos,
+// sockets and devices are not.
+func keptType(mode fs.FileMode) bool {
+	return mode.IsRegular() || mode.IsDir() || mode&fs.ModeSymlink != 0
+}
+
+// list returns the capturable paths under the root by name alone: one
+// directory read per directory, and no stat per file.
+func (p *persister) list() (map[string]bool, error) {
+	paths := map[string]bool{}
+	err := p.entries(func(rel string, d fs.DirEntry) error {
+		if keptType(d.Type()) {
+			paths[rel] = true
+		}
+		return nil
+	})
+	return paths, err
+}
+
+// entries visits every capturable path under the root, relative to it, as
+// its directory listed it.
+func (p *persister) entries(visit func(rel string, d fs.DirEntry) error) error {
 	tmp := filepath.Clean(p.tmpDir)
 	return filepath.WalkDir(p.root, func(abs string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(p.root, abs)
@@ -286,19 +359,7 @@ func (p *persister) walk(visit func(rel string, info fs.FileInfo) error) error {
 				return nil
 			}
 		}
-		info, err := d.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil // gone since it was listed
-		}
-		if err != nil {
-			return err
-		}
-		switch {
-		case info.Mode().IsRegular(), info.IsDir(), info.Mode()&fs.ModeSymlink != 0:
-		default:
-			return nil // fifos, sockets and devices are not files to keep
-		}
-		return visit(rel, info)
+		return visit(rel, d)
 	})
 }
 
@@ -308,15 +369,6 @@ func (p *persister) stat(rel string, info fs.FileInfo) fileState {
 		e.linkTarget, _ = os.Readlink(filepath.Join(p.root, rel))
 	}
 	return e
-}
-
-func (p *persister) snapshot() (map[string]fileState, error) {
-	paths := map[string]fileState{}
-	err := p.walk(func(rel string, info fs.FileInfo) error {
-		paths[rel] = p.stat(rel, info)
-		return nil
-	})
-	return paths, err
 }
 
 // plan is what one capture writes.
@@ -329,12 +381,12 @@ type plan struct {
 
 func (p *persister) plan() (*plan, error) {
 	out := &plan{}
-	seen := make(map[string]bool, len(p.baseline))
+	seen := make(map[string]bool, len(p.image))
 	h := fnv.New64a()
 	err := p.walk(func(rel string, info fs.FileInfo) error {
 		seen[rel] = true
 		cur := p.stat(rel, info)
-		if base, ok := p.baseline[rel]; ok && base == cur {
+		if p.image[rel] && cur.ctime < p.since {
 			return nil
 		}
 		out.changed = append(out.changed, rel)
@@ -345,7 +397,7 @@ func (p *persister) plan() (*plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	for rel := range p.baseline {
+	for rel := range p.image {
 		if !seen[rel] && !p.deletedAncestor(rel, seen) {
 			out.deleted = append(out.deleted, rel)
 		}
@@ -363,7 +415,7 @@ func (p *persister) plan() (*plan, error) {
 // is listed.
 func (p *persister) deletedAncestor(rel string, seen map[string]bool) bool {
 	for dir := path.Dir(rel); dir != "."; dir = path.Dir(dir) {
-		if _, inBase := p.baseline[dir]; inBase && !seen[dir] {
+		if p.image[dir] && !seen[dir] {
 			return true
 		}
 	}
