@@ -12,11 +12,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeStore stands in for the sidecar's presign route and the S3 object it
@@ -156,6 +158,9 @@ func image(t *testing.T) string {
 	if err := os.MkdirAll(filepath.Join(root, "workspace"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The filesystem stamps change times from a coarse clock: let it tick, so
+	// the image predates the sandbox's start the way a real image does.
+	time.Sleep(20 * time.Millisecond)
 	return root
 }
 
@@ -355,6 +360,43 @@ func resumedSession(t *testing.T) (*persister, string, *fakeStore) {
 		t.Fatal(err)
 	}
 	return p2, resumed, store
+}
+
+// An image file rewritten to the same size with its old modification time put
+// back still counts as changed: its change time moved, and nothing sets that
+// back. Start lists the image by name, so no stat taken there could catch it.
+func TestPersist_CapturesAChangeThatHidesItsModificationTime(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux has a change time; elsewhere the modification time stands in for it")
+	}
+	store := newFakeStore(t)
+	root := image(t)
+	p := testPersister(t, root, store)
+	abs := filepath.Join(root, "etc/config")
+	before, err := os.Stat(abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "etc/config", "changed!\n") // same length as "original\n"
+	if err := os.Chtimes(abs, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := p.capture(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	names, _ := store.archived(t)
+	if !slices.Contains(names, "etc/config") {
+		t.Fatalf("capture missed a rewrite with its modification time put back: %v", names)
+	}
+	if slices.Contains(names, "usr/share/doc/readme") {
+		t.Errorf("capture holds an untouched image file: %v", names)
+	}
 }
 
 func TestPersist_ResumedSessionUploadsNothingUntilItChanges(t *testing.T) {
