@@ -95,6 +95,16 @@ type persister struct {
 	mu         sync.Mutex // one capture at a time
 	lastDigest uint64
 	lastSaved  *Saved
+
+	// What the last restore left, until the first capture compares against
+	// it: the paths it wrote, the state of those and of the directories above
+	// them (writing into a directory moves its times), the deletions it
+	// applied, and the capture it came from. A first capture that finds
+	// exactly that uploads nothing, without a second walk at start to learn it.
+	restored        map[string]fileState
+	restoredPaths   []string
+	restoredDeleted []string
+	restoredSaved   *Saved
 }
 
 // newPersister reads its configuration from the environment. It returns nil
@@ -141,7 +151,7 @@ func (p *persister) start(ctx context.Context) error {
 	p.log.Info("persist baseline recorded", "paths", len(baseline), "millis", time.Since(began).Milliseconds())
 
 	began = time.Now()
-	saved, err := p.restore(ctx)
+	saved, done, err := p.restore(ctx)
 	if err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
@@ -149,13 +159,50 @@ func (p *persister) start(ctx context.Context) error {
 		p.log.Info("persist: nothing to restore, first run")
 		return nil
 	}
+	extracted := time.Since(began)
 	// What was just restored is what storage holds, so the next capture
-	// uploads only once something changes.
-	if plan, err := p.plan(); err == nil {
-		p.lastDigest, p.lastSaved = plan.digest, saved
+	// uploads only once something changes. Only the restored paths are
+	// stated here; the capture's own walk finds anything else.
+	p.restored = make(map[string]fileState, len(done.paths))
+	for _, rel := range done.paths {
+		for ; rel != "."; rel = path.Dir(rel) {
+			if _, seen := p.restored[rel]; seen {
+				break
+			}
+			if info, err := os.Lstat(filepath.Join(p.root, rel)); err == nil {
+				p.restored[rel] = p.stat(rel, info)
+			}
+		}
 	}
-	p.log.Info("persist restored", "size", saved.Size, "millis", time.Since(began).Milliseconds())
+	p.restoredPaths, p.restoredDeleted, p.restoredSaved = done.paths, done.deleted, saved
+	p.log.Info("persist restored", "size", saved.Size, "paths", len(done.paths),
+		"millis", time.Since(began).Milliseconds(), "extractMillis", extracted.Milliseconds())
 	return nil
+}
+
+// unchangedSinceRestore reports whether a plan finds the filesystem exactly
+// as the last restore left it: every changed path one the restore wrote or
+// wrote under, in the state it left it; every path it wrote still there; and
+// the same deletions. Anything written, created or removed since moves a
+// ctime (the parent directory's, for a create or a removal) or drops a path,
+// so it never matches.
+func (p *persister) unchangedSinceRestore(plan *plan) bool {
+	if !slices.Equal(plan.deleted, p.restoredDeleted) {
+		return false
+	}
+	changed := make(map[string]bool, len(plan.changed))
+	for i, rel := range plan.changed {
+		if state, ok := p.restored[rel]; !ok || state != plan.states[i] {
+			return false
+		}
+		changed[rel] = true
+	}
+	for _, rel := range p.restoredPaths {
+		if !changed[rel] {
+			return false
+		}
+	}
+	return true
 }
 
 // loop captures every interval until ctx ends.
@@ -274,9 +321,10 @@ func (p *persister) snapshot() (map[string]fileState, error) {
 
 // plan is what one capture writes.
 type plan struct {
-	changed []string // root-relative, in walk order (parents first)
-	deleted []string // topmost deleted image paths, sorted
-	digest  uint64   // identifies the plan, to skip an upload of nothing new
+	changed []string    // root-relative, in walk order (parents first)
+	states  []fileState // the state of each changed path, as planned
+	deleted []string    // topmost deleted image paths, sorted
+	digest  uint64      // identifies the plan, to skip an upload of nothing new
 }
 
 func (p *persister) plan() (*plan, error) {
@@ -290,6 +338,7 @@ func (p *persister) plan() (*plan, error) {
 			return nil
 		}
 		out.changed = append(out.changed, rel)
+		out.states = append(out.states, cur)
 		writeDigest(h, rel, cur)
 		return nil
 	})
@@ -343,9 +392,17 @@ func (p *persister) capture(ctx context.Context) (*Saved, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	began := time.Now()
 	plan, err := p.plan()
 	if err != nil {
 		return nil, fmt.Errorf("walk: %w", err)
+	}
+	walked := time.Since(began)
+	if p.restored != nil {
+		if p.lastSaved == nil && p.unchangedSinceRestore(plan) {
+			p.lastDigest, p.lastSaved = plan.digest, p.restoredSaved
+		}
+		p.restored, p.restoredPaths, p.restoredDeleted, p.restoredSaved = nil, nil, nil, nil
 	}
 	if p.lastSaved != nil && plan.digest == p.lastDigest {
 		return p.lastSaved, nil
@@ -362,6 +419,7 @@ func (p *persister) capture(ctx context.Context) (*Saved, error) {
 	if err := p.write(archive, plan); err != nil {
 		return nil, err
 	}
+	written := time.Since(began)
 	size, err := archive.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, err
@@ -376,7 +434,9 @@ func (p *persister) capture(ctx context.Context) (*Saved, error) {
 	}
 	saved := &Saved{ETag: etag, Size: size}
 	p.lastDigest, p.lastSaved = plan.digest, saved
-	p.log.Info("persist captured", "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size)
+	p.log.Info("persist captured", "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size,
+		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
+		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
 	return saved, nil
 }
 
@@ -537,32 +597,40 @@ func (p *persister) upload(ctx context.Context, body io.Reader, size int64) (str
 // there is none: the first run of a persistent sandbox. S3 answers a missing
 // object 404 only to credentials that may list the bucket; without that it is
 // a 403, which fails the restore rather than risk discarding a capture.
-func (p *persister) restore(ctx context.Context) (*Saved, error) {
+func (p *persister) restore(ctx context.Context) (*Saved, *applied, error) {
 	url, err := p.presign(ctx, http.MethodGet)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("download: %w", err)
+		return nil, nil, fmt.Errorf("download: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("download: %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, nil, fmt.Errorf("download: %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	counted := &counter{r: resp.Body}
-	if err := p.extract(counted); err != nil {
-		return nil, err
+	done, err := p.extract(counted)
+	if err != nil {
+		return nil, nil, err
 	}
-	return &Saved{ETag: resp.Header.Get("ETag"), Size: counted.n}, nil
+	return &Saved{ETag: resp.Header.Get("ETag"), Size: counted.n}, done, nil
+}
+
+// applied is what an extract wrote: the root-relative paths it restored, and
+// the deletions in the archive.
+type applied struct {
+	paths   []string
+	deleted []string
 }
 
 type counter struct {
@@ -580,11 +648,14 @@ func (c *counter) Read(b []byte) (int, error) {
 // logged and left: the archive was made by this sandbox's own user, so that is
 // a changed image or permission, and one file should not keep the rest of the
 // sandbox from starting.
-func (p *persister) extract(src io.Reader) error {
+func (p *persister) extract(src io.Reader) (*applied, error) {
 	gz, err := gzip.NewReader(src)
 	if err != nil {
-		return fmt.Errorf("open archive: %w", err)
+		return nil, fmt.Errorf("open archive: %w", err)
 	}
+	done := &applied{}
+	// Directories known to exist, so each entry need not stat its parents.
+	made := map[string]bool{}
 	tr := tar.NewReader(gz)
 	type dirState struct {
 		abs   string
@@ -600,12 +671,12 @@ func (p *persister) extract(src io.Reader) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("read archive: %w", err)
+			return nil, fmt.Errorf("read archive: %w", err)
 		}
 		if hdr.Name == deletedName {
 			list, err := io.ReadAll(tr)
 			if err != nil {
-				return fmt.Errorf("read archive: %w", err)
+				return nil, fmt.Errorf("read archive: %w", err)
 			}
 			deleted = strings.Split(string(list), "\n")
 			continue
@@ -623,10 +694,14 @@ func (p *persister) extract(src io.Reader) error {
 			p.log.Warn("persist: path not restored", "path", "/"+rel, "error", err)
 			continue
 		}
-		if err := p.apply(hdr, abs, tr); err != nil {
+		if err := p.apply(hdr, abs, tr, made); err != nil {
 			failed++
 			p.log.Warn("persist: path not restored", "path", "/"+rel, "error", err)
 			continue
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir, tar.TypeReg, tar.TypeSymlink:
+			done.paths = append(done.paths, rel)
 		}
 		if hdr.Typeflag == tar.TypeDir {
 			dirs = append(dirs, dirState{abs, archiveMode(hdr), hdr.ModTime})
@@ -637,6 +712,7 @@ func (p *persister) extract(src io.Reader) error {
 		if !ok || p.skipped(rel) {
 			continue
 		}
+		done.deleted = append(done.deleted, rel)
 		// RemoveAll never follows the final name, but it resolves the ones
 		// before it: a symlink there would delete outside the root.
 		err := p.underSymlink(rel)
@@ -664,12 +740,15 @@ func (p *persister) extract(src io.Reader) error {
 	if failed > 0 {
 		p.log.Warn("persist: restore incomplete", "failed", failed)
 	}
-	return nil
+	return done, nil
 }
 
-func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader) error {
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
+func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader, made map[string]bool) error {
+	if parent := filepath.Dir(abs); !made[parent] {
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
+		made[parent] = true
 	}
 	mode := archiveMode(hdr)
 	switch hdr.Typeflag {
@@ -682,6 +761,7 @@ func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader) error {
 		if err := os.MkdirAll(abs, 0o755); err != nil {
 			return err
 		}
+		made[abs] = true
 		// Owner-writable until extract has restored what is inside; its own
 		// mode is set after.
 		if err := os.Chmod(abs, mode|0o700); err != nil {
@@ -693,6 +773,7 @@ func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader) error {
 		if err := removeExisting(abs); err != nil {
 			return err
 		}
+		delete(made, abs)
 		f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 		if err != nil {
 			return err
@@ -709,6 +790,7 @@ func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader) error {
 		if err := removeExisting(abs); err != nil {
 			return err
 		}
+		delete(made, abs)
 		if err := os.Symlink(hdr.Linkname, abs); err != nil {
 			return err
 		}

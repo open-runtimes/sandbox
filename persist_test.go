@@ -324,6 +324,102 @@ func TestPersist_UploadsNothingWhenNothingChanged(t *testing.T) {
 	}
 }
 
+// resumedSession saves a session with new files, a symlink, a chmod and image
+// deletions, then restores it into a fresh image.
+func resumedSession(t *testing.T) (*persister, string, *fakeStore) {
+	t.Helper()
+	store := newFakeStore(t)
+	first := image(t)
+	p := testPersister(t, first, store)
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, first, "workspace/app/main.py", "print('hi')\n")
+	writeFile(t, first, "workspace/app/util.py", "x = 1\n")
+	if err := os.Symlink("app/main.py", filepath.Join(first, "workspace/link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(first, "bin/tool"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(first, "lib/old")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.capture(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed := image(t)
+	p2 := testPersister(t, resumed, store)
+	if err := p2.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return p2, resumed, store
+}
+
+func TestPersist_ResumedSessionUploadsNothingUntilItChanges(t *testing.T) {
+	t.Parallel()
+	p, _, store := resumedSession(t)
+
+	saved, err := p.capture(t.Context())
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.putCount() != 1 || saved.ETag != `"1"` {
+		t.Fatalf("a capture straight after restore uploaded again: %d uploads, saved %+v", store.putCount(), saved)
+	}
+	if p.restored != nil {
+		t.Fatal("the restore's record was kept past the first capture")
+	}
+}
+
+func TestPersist_ResumedSessionUploadsWhatChangedSinceRestore(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(t *testing.T, root string){
+		"modified": func(t *testing.T, root string) {
+			t.Helper()
+			writeFile(t, root, "workspace/app/main.py", "print('bye')\n")
+		},
+		"created": func(t *testing.T, root string) {
+			t.Helper()
+			writeFile(t, root, "workspace/app/new.py", "")
+		},
+		"deleted": func(t *testing.T, root string) {
+			t.Helper()
+			if err := os.Remove(filepath.Join(root, "workspace/app/util.py")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"image path deleted": func(t *testing.T, root string) {
+			t.Helper()
+			if err := os.Remove(filepath.Join(root, "usr/share/doc/readme")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"chmod": func(t *testing.T, root string) {
+			t.Helper()
+			if err := os.Chmod(filepath.Join(root, "workspace/app/main.py"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p, root, store := resumedSession(t)
+			change(t, root)
+
+			if _, err := p.capture(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			if store.putCount() != 2 {
+				t.Fatalf("a change since restore was not uploaded (%d uploads)", store.putCount())
+			}
+		})
+	}
+}
+
 func TestPersist_SizeCapFailsTheCaptureAndKeepsTheLastOne(t *testing.T) {
 	t.Parallel()
 	store := newFakeStore(t)
@@ -419,7 +515,7 @@ func TestPersist_RestoreRefusesPathsOutsideTheRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
-	if err := p.extract(&buf); err != nil {
+	if _, err := p.extract(&buf); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 	if exists(parent, "escape") || exists(parent, "escape2") {
@@ -473,7 +569,7 @@ func TestPersist_RestoreNeverWritesOrDeletesThroughSymlinks(t *testing.T) {
 	)
 
 	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
-	if err := p.extract(buf); err != nil {
+	if _, err := p.extract(buf); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 
@@ -505,7 +601,7 @@ func TestPersist_DirectoryMetadataNeverFollowsAReplacingSymlink(t *testing.T) {
 	)
 
 	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
-	if err := p.extract(buf); err != nil {
+	if _, err := p.extract(buf); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 
@@ -527,7 +623,7 @@ func TestPersist_RestoresIntoReadOnlyDirectories(t *testing.T) {
 	)
 
 	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
-	if err := p.extract(buf); err != nil {
+	if _, err := p.extract(buf); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 
