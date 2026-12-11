@@ -619,8 +619,12 @@ func (p *persister) captureDelta(ctx context.Context) (*Saved, error) {
 	}
 	walked := time.Since(began)
 	if p.restored != nil {
+		// What the restore applied is the delta storage holds, whether or
+		// not the filesystem has moved on from it; only an unchanged one
+		// lets this plan skip the upload.
+		b.delta = p.restoredSaved
 		if p.unchangedSinceRestore(plan) {
-			b.delta, b.deltaDigest = p.restoredSaved, plan.digest
+			b.deltaDigest = plan.digest
 		}
 		p.restored, p.restoredPaths, p.restoredDeleted, p.restoredSaved = nil, nil, nil, nil
 	}

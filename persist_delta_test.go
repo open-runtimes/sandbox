@@ -257,3 +257,37 @@ func TestPersist_StaleDeltaIsLeftOutAndRetired(t *testing.T) {
 		t.Errorf("stale delta not retired: %v", names)
 	}
 }
+
+// A resume whose first capture is too large for a delta makes a new base and
+// retires the delta it restored.
+func TestPersist_ResumedDeltaIsRetiredByANewBase(t *testing.T) {
+	t.Parallel()
+	p, root, store := deltaSession(t)
+	writeFile(t, root, "workspace/later.txt", "in the delta\n")
+	if _, err := p.capture(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed := image(t)
+	p2 := testPersister(t, resumed, store)
+	if err := p2.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, 256<<10)
+	_, _ = rand.Read(big)
+	writeFile(t, resumed, "workspace/big.bin", string(big))
+	saved, err := p2.capture(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.putCount() != 2 || store.deltaPutCount() != 2 {
+		t.Fatalf("large change after resume: %d base and %d delta uploads, want 2 and 2",
+			store.putCount(), store.deltaPutCount())
+	}
+	if names, _ := store.deltaArchived(t); !slices.Equal(names, []string{baseName}) {
+		t.Errorf("restored delta not retired: %v", names)
+	}
+	if want := int64(len(store.object) + len(store.delta)); saved.Size != want {
+		t.Errorf("saved size %d, want %d", saved.Size, want)
+	}
+}
