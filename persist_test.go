@@ -21,61 +21,90 @@ import (
 	"time"
 )
 
-// fakeStore stands in for the sidecar's presign route and the S3 object it
-// signs for: one object, held in memory.
+// fakeStore stands in for the sidecar's presign routes and the S3 objects
+// they sign for, held in memory: the base, and the delta when the store
+// serves one (newDeltaStore), as a sidecar from before deltas does not.
 type fakeStore struct {
-	mu       sync.Mutex
-	object   []byte
-	puts     int
-	failGets bool
-	srv      *httptest.Server
+	mu        sync.Mutex
+	object    []byte
+	puts      int
+	delta     []byte
+	deltaPuts int
+	failGets  bool
+	srv       *httptest.Server
 }
 
 func newFakeStore(t *testing.T) *fakeStore {
 	t.Helper()
+	return startFakeStore(t, false)
+}
+
+func newDeltaStore(t *testing.T) *fakeStore {
+	t.Helper()
+	return startFakeStore(t, true)
+}
+
+func startFakeStore(t *testing.T, deltas bool) *fakeStore {
+	t.Helper()
 	s := &fakeStore{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /persist/presign", func(w http.ResponseWriter, r *http.Request) {
-		var ask struct{ Method string }
-		if err := json.NewDecoder(r.Body).Decode(&ask); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"url": s.srv.URL + "/object?signed-for=" + ask.Method})
-	})
-	mux.HandleFunc("/object", func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if r.URL.Query().Get("signed-for") != r.Method {
-			http.Error(w, "signature does not match", http.StatusForbidden)
-			return
-		}
-		switch r.Method {
-		case http.MethodGet:
-			if s.failGets {
-				http.Error(w, "boom", http.StatusInternalServerError)
+	presign := func(object string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var ask struct{ Method string }
+			if err := json.NewDecoder(r.Body).Decode(&ask); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if s.object == nil {
-				http.Error(w, "NoSuchKey", http.StatusNotFound)
-				return
-			}
-			w.Header().Set("ETag", `"`+strconv.Itoa(s.puts)+`"`)
-			_, _ = w.Write(s.object)
-		case http.MethodPut:
-			if r.ContentLength < 0 {
-				http.Error(w, "chunked bodies are refused", http.StatusLengthRequired)
-				return
-			}
-			body, _ := io.ReadAll(r.Body)
-			s.object = body
-			s.puts++
-			w.Header().Set("ETag", `"`+strconv.Itoa(s.puts)+`"`)
+			writeJSON(w, http.StatusOK, map[string]string{"url": s.srv.URL + "/" + object + "?signed-for=" + ask.Method})
 		}
-	})
+	}
+	mux.HandleFunc("POST /persist/presign", presign("object"))
+	if deltas {
+		mux.HandleFunc("POST /persist/delta/presign", presign("delta"))
+	}
+	serve := func(body *[]byte, puts *int, tag string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if r.URL.Query().Get("signed-for") != r.Method {
+				http.Error(w, "signature does not match", http.StatusForbidden)
+				return
+			}
+			etag := `"` + tag + strconv.Itoa(*puts) + `"`
+			switch r.Method {
+			case http.MethodGet:
+				if s.failGets {
+					http.Error(w, "boom", http.StatusInternalServerError)
+					return
+				}
+				if *body == nil {
+					http.Error(w, "NoSuchKey", http.StatusNotFound)
+					return
+				}
+				w.Header().Set("ETag", etag)
+				_, _ = w.Write(*body)
+			case http.MethodPut:
+				if r.ContentLength < 0 {
+					http.Error(w, "chunked bodies are refused", http.StatusLengthRequired)
+					return
+				}
+				*body, _ = io.ReadAll(r.Body)
+				*puts++
+				w.Header().Set("ETag", `"`+tag+strconv.Itoa(*puts)+`"`)
+			}
+		}
+	}
+	mux.HandleFunc("/object", serve(&s.object, &s.puts, ""))
+	mux.HandleFunc("/delta", serve(&s.delta, &s.deltaPuts, "d"))
 	s.srv = httptest.NewServer(mux)
 	t.Cleanup(s.srv.Close)
 	return s
+}
+
+func (s *fakeStore) deltaPutCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deltaPuts
 }
 
 func (s *fakeStore) putCount() int {
@@ -89,7 +118,20 @@ func (s *fakeStore) archived(t *testing.T) (names, deleted []string) {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	gz, err := gzip.NewReader(bytes.NewReader(s.object))
+	return entries(t, s.object)
+}
+
+// deltaArchived lists the entries of the stored delta and its deletion list.
+func (s *fakeStore) deltaArchived(t *testing.T) (names, deleted []string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return entries(t, s.delta)
+}
+
+func entries(t *testing.T, object []byte) (names, deleted []string) {
+	t.Helper()
+	gz, err := gzip.NewReader(bytes.NewReader(object))
 	if err != nil {
 		t.Fatalf("open capture: %v", err)
 	}
@@ -557,7 +599,7 @@ func TestPersist_RestoreRefusesPathsOutsideTheRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
-	if _, err := p.extract(&buf); err != nil {
+	if _, err := p.extract(&buf, ""); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 	if exists(parent, "escape") || exists(parent, "escape2") {
@@ -611,7 +653,7 @@ func TestPersist_RestoreNeverWritesOrDeletesThroughSymlinks(t *testing.T) {
 	)
 
 	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
-	if _, err := p.extract(buf); err != nil {
+	if _, err := p.extract(buf, ""); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 
@@ -643,7 +685,7 @@ func TestPersist_DirectoryMetadataNeverFollowsAReplacingSymlink(t *testing.T) {
 	)
 
 	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
-	if _, err := p.extract(buf); err != nil {
+	if _, err := p.extract(buf, ""); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 
@@ -665,7 +707,7 @@ func TestPersist_RestoresIntoReadOnlyDirectories(t *testing.T) {
 	)
 
 	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
-	if _, err := p.extract(buf); err != nil {
+	if _, err := p.extract(buf, ""); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 

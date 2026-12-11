@@ -33,6 +33,12 @@ import (
 //     interval in the background, as one gzipped tar uploaded over the
 //     previous one.
 //
+// Where the sidecar serves a second object (the delta), a capture after the
+// first uploads only what changed since the full capture in storage (the
+// base), over the previous delta. A delta names the base it builds on, so a
+// delta left over a newer base is never applied. When the delta would be half
+// the base or more, the capture uploads a new base instead.
+//
 // A path changed when its change time is at or after the start: writing,
 // truncating, chmod, chown, utimes and a rename over all advance it, and no
 // program can set it back. Paths the image had and the sandbox lacks are
@@ -52,6 +58,19 @@ import (
 // deletedName is the archive entry listing deleted image paths, one per line.
 // It is the last entry, and a path of that name in the sandbox is not captured.
 const deletedName = ".sandbox-persist-deleted"
+
+// baseName is a delta's first entry: the ETag of the base it applies to.
+const baseName = ".sandbox-persist-base"
+
+// deltaObject is the sidecar's name for the delta object.
+const deltaObject = "delta"
+
+// errNoDelta is a sidecar that serves no delta object: an orchestrator from
+// before deltas. Every capture is then a full one.
+var errNoDelta = errors.New("the sidecar serves no delta object")
+
+// errStaleDelta is a delta made over a base other than the one restored.
+var errStaleDelta = errors.New("delta builds on another base")
 
 // tempPattern names the capture's temporary file, which is never captured.
 const tempPattern = ".sandbox-persist-*.tar.gz"
@@ -103,6 +122,9 @@ type persister struct {
 	lastDigest uint64
 	lastSaved  *Saved
 
+	deltas bool  // the sidecar serves a delta object
+	base   *base // the full capture deltas build on; nil until one is known
+
 	// What the last restore left, until the first capture compares against
 	// it: the paths it wrote, the state of those and of the directories above
 	// them (writing into a directory moves its times), the deletions it
@@ -112,6 +134,47 @@ type persister struct {
 	restoredPaths   []string
 	restoredDeleted []string
 	restoredSaved   *Saved
+}
+
+// base is the full capture in storage, as this session knows it.
+type base struct {
+	saved Saved
+	// since is the change time from which a path counts as changed since
+	// this base: read before its capture walked, or after its restore.
+	since   int64
+	paths   map[string]bool // the paths it holds
+	deleted map[string]bool // the topmost image paths it deletes
+	// delta is the delta in storage over this base, nil when there is none,
+	// and deltaDigest the plan it was made from.
+	delta       *Saved
+	deltaDigest uint64
+}
+
+// total is what storage holds: the base and its delta.
+func (b *base) total() *Saved {
+	if b.delta == nil {
+		return &b.saved
+	}
+	return &Saved{ETag: b.delta.ETag, Size: b.saved.Size + b.delta.Size}
+}
+
+// gone reports whether rel is an image path this base deletes, itself or
+// under a directory it deletes.
+func (b *base) gone(rel string) bool {
+	for ; rel != "."; rel = path.Dir(rel) {
+		if b.deleted[rel] {
+			return true
+		}
+	}
+	return false
+}
+
+func set(paths []string) map[string]bool {
+	m := make(map[string]bool, len(paths))
+	for _, rel := range paths {
+		m[rel] = true
+	}
+	return m
 }
 
 // newPersister reads its configuration from the environment. It returns nil
@@ -163,18 +226,63 @@ func (p *persister) start(ctx context.Context) error {
 	p.log.Info("persist image listed", "paths", len(image), "millis", time.Since(began).Milliseconds())
 
 	began = time.Now()
-	saved, done, err := p.restore(ctx)
+	deltaURL, err := p.presign(ctx, http.MethodGet, deltaObject)
+	switch {
+	case errors.Is(err, errNoDelta):
+	case err != nil:
+		return fmt.Errorf("restore: %w", err)
+	default:
+		p.deltas = true
+	}
+	saved, done, err := p.restore(ctx, "", "")
 	if err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
 	if saved == nil {
-		p.log.Info("persist: nothing to restore, first run")
+		p.log.Info("persist: nothing to restore, first run", "deltas", p.deltas)
 		return nil
 	}
 	extracted := time.Since(began)
-	// What was just restored is what storage holds, so the next capture
-	// uploads only once something changes. Only the restored paths are
-	// stated here; the capture's own walk finds anything else.
+	if !p.deltas {
+		p.remember(saved, done)
+		p.log.Info("persist restored", "size", saved.Size, "paths", len(done.paths),
+			"millis", time.Since(began).Milliseconds(), "extractMillis", extracted.Milliseconds())
+		return nil
+	}
+
+	// Read after the base is down and before its delta goes on: what the
+	// delta writes then counts as changed since the base, as it was.
+	since, err = p.nextTick()
+	if err != nil {
+		return fmt.Errorf("read filesystem clock: %w", err)
+	}
+	p.base = &base{saved: *saved, since: since, paths: set(done.paths), deleted: set(done.deleted)}
+	delta, deltaDone, err := p.restore(ctx, deltaURL, saved.ETag)
+	switch {
+	case errors.Is(err, errStaleDelta):
+		delta, deltaDone = nil, &applied{}
+		p.log.Info("persist: delta builds on another base, left out")
+	case err != nil:
+		return fmt.Errorf("restore delta: %w", err)
+	case delta == nil:
+		deltaDone = &applied{}
+	}
+	p.remember(delta, deltaDone)
+	deltaSize := int64(0)
+	if delta != nil {
+		deltaSize = delta.Size
+	}
+	p.log.Info("persist restored", "size", saved.Size, "paths", len(done.paths),
+		"deltaSize", deltaSize, "deltaPaths", len(deltaDone.paths),
+		"millis", time.Since(began).Milliseconds(), "extractMillis", extracted.Milliseconds())
+	return nil
+}
+
+// remember records what a restore left, so the next capture uploads only once
+// something changes: saved is what storage holds for the paths done wrote,
+// nil when nothing was restored. Only the restored paths are stated here; the
+// capture's own walk finds anything else.
+func (p *persister) remember(saved *Saved, done *applied) {
 	p.restored = make(map[string]fileState, len(done.paths))
 	for _, rel := range done.paths {
 		for ; rel != "."; rel = path.Dir(rel) {
@@ -187,9 +295,6 @@ func (p *persister) start(ctx context.Context) error {
 		}
 	}
 	p.restoredPaths, p.restoredDeleted, p.restoredSaved = done.paths, done.deleted, saved
-	p.log.Info("persist restored", "size", saved.Size, "paths", len(done.paths),
-		"millis", time.Since(began).Milliseconds(), "extractMillis", extracted.Milliseconds())
-	return nil
 }
 
 // clock returns the change time from which a path counts as changed. Nothing
@@ -214,6 +319,24 @@ func (p *persister) clock() (int64, error) {
 		return 0, err
 	}
 	return statOf(info).ctime, nil
+}
+
+// nextTick returns the first filesystem time after the current one: every
+// path written before the call has an earlier change time. A path stamped in
+// the same tick as clock's probe would otherwise count as changed.
+func (p *persister) nextTick() (int64, error) {
+	now, err := p.clock()
+	if err != nil {
+		return 0, err
+	}
+	for range 1000 {
+		time.Sleep(time.Millisecond)
+		next, err := p.clock()
+		if err != nil || next > now {
+			return next, err
+		}
+	}
+	return now, nil
 }
 
 // unchangedSinceRestore reports whether a plan finds the filesystem exactly
@@ -277,7 +400,7 @@ func (s *server) handlePersist(w http.ResponseWriter, r *http.Request) {
 
 // skipped reports whether a root-relative path is never captured.
 func (p *persister) skipped(rel string) bool {
-	if rel == deletedName {
+	if rel == deletedName || rel == baseName {
 		return true
 	}
 	for _, s := range p.skip {
@@ -379,14 +502,32 @@ type plan struct {
 	digest  uint64      // identifies the plan, to skip an upload of nothing new
 }
 
-func (p *persister) plan() (*plan, error) {
+// plan finds what differs: from the image when b is nil, for a full capture;
+// otherwise from base b, for a delta. A path is changed when its change time
+// is at or after the threshold, or when neither the image nor the base has
+// it. A deletion is a path the image or the base has and the walk did not
+// find, listed only where its parent is still there.
+func (p *persister) plan(b *base) (*plan, error) {
+	since, known := p.since, p.image
+	if b != nil {
+		since = b.since
+		known = make(map[string]bool, len(p.image)+len(b.paths))
+		for rel := range p.image {
+			if !b.gone(rel) {
+				known[rel] = true
+			}
+		}
+		for rel := range b.paths {
+			known[rel] = true
+		}
+	}
 	out := &plan{}
-	seen := make(map[string]bool, len(p.image))
+	seen := make(map[string]bool, len(known))
 	h := fnv.New64a()
 	err := p.walk(func(rel string, info fs.FileInfo) error {
 		seen[rel] = true
 		cur := p.stat(rel, info)
-		if p.image[rel] && cur.ctime < p.since {
+		if cur.ctime < since && (p.image[rel] || (b != nil && b.paths[rel])) {
 			return nil
 		}
 		out.changed = append(out.changed, rel)
@@ -397,8 +538,8 @@ func (p *persister) plan() (*plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	for rel := range p.image {
-		if !seen[rel] && !p.deletedAncestor(rel, seen) && !p.present(rel) {
+	for rel := range known {
+		if !seen[rel] && !deletedAncestor(rel, known, seen) && !p.present(rel, since) {
 			out.deleted = append(out.deleted, rel)
 		}
 	}
@@ -410,26 +551,26 @@ func (p *persister) plan() (*plan, error) {
 	return out, nil
 }
 
-// deletedAncestor reports whether a deleted path lies under an image directory
+// deletedAncestor reports whether a deleted path lies under a known directory
 // that was deleted too, which already covers it: only the topmost deleted path
 // is listed.
-func (p *persister) deletedAncestor(rel string, seen map[string]bool) bool {
+func deletedAncestor(rel string, known, seen map[string]bool) bool {
 	for dir := path.Dir(rel); dir != "."; dir = path.Dir(dir) {
-		if p.image[dir] && !seen[dir] {
+		if known[dir] && !seen[dir] {
 			return true
 		}
 	}
 	return false
 }
 
-// present reports whether a path the walk did not keep is still the one the
-// image had: the listing takes each type from its directory entry, so it can
-// keep a special file the walk drops by its full mode, and that is no
-// deletion. A node made since start, such as a fifo put over an image file,
-// replaced the image's path, and that is one.
-func (p *persister) present(rel string) bool {
+// present reports whether a path the walk did not keep is still the one
+// there at since: the listing takes each type from its directory entry, so it
+// can keep a special file the walk drops by its full mode, and that is no
+// deletion. A node made since, such as a fifo put over an image file, replaced
+// the path, and that is one.
+func (p *persister) present(rel string, since int64) bool {
 	info, err := os.Lstat(filepath.Join(p.root, filepath.FromSlash(rel)))
-	return err == nil && statOf(info).ctime < p.since
+	return err == nil && statOf(info).ctime < since
 }
 
 func writeDigest(h io.Writer, rel string, e fileState) {
@@ -446,16 +587,82 @@ func writeDigest(h io.Writer, rel string, e fileState) {
 	_, _ = h.Write([]byte(e.linkTarget))
 }
 
-// capture archives what differs from the image and uploads it over the last
-// capture. A capture with nothing new since the last upload uploads nothing.
-// The upload replaces the object whole, so a capture that fails part-way
-// leaves the previous one in place.
+// capture archives what differs and uploads it. A capture with nothing new
+// since the last upload uploads nothing. An upload replaces its object whole,
+// so a capture that fails part-way leaves the previous one in place.
 func (p *persister) capture(ctx context.Context) (*Saved, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.deltas && p.base != nil {
+		saved, err := p.captureDelta(ctx)
+		if saved != nil || err != nil {
+			return saved, err
+		}
+	}
+	return p.captureFull(ctx)
+}
+
+// captureDelta uploads what changed since the base over the last delta. It
+// returns nil, nil when a full capture should be made instead: the delta
+// would be half the base or more, or the sidecar serves no delta object.
+func (p *persister) captureDelta(ctx context.Context) (*Saved, error) {
+	b := p.base
 	began := time.Now()
-	plan, err := p.plan()
+	plan, err := p.plan(b)
+	if err != nil {
+		return nil, fmt.Errorf("walk: %w", err)
+	}
+	walked := time.Since(began)
+	if p.restored != nil {
+		if p.unchangedSinceRestore(plan) {
+			b.delta, b.deltaDigest = p.restoredSaved, plan.digest
+		}
+		p.restored, p.restoredPaths, p.restoredDeleted, p.restoredSaved = nil, nil, nil, nil
+	}
+	if b.delta == nil && len(plan.changed) == 0 && len(plan.deleted) == 0 {
+		return b.total(), nil
+	}
+	if b.delta != nil && plan.digest == b.deltaDigest {
+		return b.total(), nil
+	}
+
+	archive, size, err := p.archive(plan, b.saved.ETag)
+	if err != nil {
+		return nil, err
+	}
+	defer p.discard(archive)
+	written := time.Since(began)
+	if size*2 >= b.saved.Size {
+		p.log.Info("persist: delta too large, capturing in full", "size", size, "baseSize", b.saved.Size)
+		return nil, nil
+	}
+	etag, err := p.upload(ctx, archive, size, deltaObject)
+	if errors.Is(err, errNoDelta) {
+		p.deltas = false
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	b.delta, b.deltaDigest = &Saved{ETag: etag, Size: size}, plan.digest
+	p.log.Info("persist captured", "delta", true, "changed", len(plan.changed), "deleted", len(plan.deleted),
+		"size", size, "baseSize", b.saved.Size,
+		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
+		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
+	return b.total(), nil
+}
+
+// captureFull uploads everything that differs from the image over the last
+// full capture. With deltas, it becomes the base the next ones build on, and
+// a delta left in storage over the old base is never applied again.
+func (p *persister) captureFull(ctx context.Context) (*Saved, error) {
+	began := time.Now()
+	since, err := p.clock()
+	if err != nil {
+		return nil, fmt.Errorf("read filesystem clock: %w", err)
+	}
+	plan, err := p.plan(nil)
 	if err != nil {
 		return nil, fmt.Errorf("walk: %w", err)
 	}
@@ -470,36 +677,55 @@ func (p *persister) capture(ctx context.Context) (*Saved, error) {
 		return p.lastSaved, nil
 	}
 
-	archive, err := os.CreateTemp(p.tmpDir, tempPattern)
+	archive, size, err := p.archive(plan, "")
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		_ = archive.Close()
-		_ = os.Remove(archive.Name())
-	}()
-	if err := p.write(archive, plan); err != nil {
-		return nil, err
-	}
+	defer p.discard(archive)
 	written := time.Since(began)
-	size, err := archive.Seek(0, io.SeekEnd)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := archive.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-
-	etag, err := p.upload(ctx, archive, size)
+	etag, err := p.upload(ctx, archive, size, "")
 	if err != nil {
 		return nil, err
 	}
 	saved := &Saved{ETag: etag, Size: size}
 	p.lastDigest, p.lastSaved = plan.digest, saved
+	if p.deltas {
+		p.base = &base{saved: *saved, since: since, paths: set(plan.changed), deleted: set(plan.deleted)}
+	}
 	p.log.Info("persist captured", "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size,
 		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
 		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
 	return saved, nil
+}
+
+// archive writes a plan to a temporary file and returns it rewound, with its
+// size. A delta names the base it builds on; a full capture passes "".
+func (p *persister) archive(plan *plan, base string) (*os.File, int64, error) {
+	archive, err := os.CreateTemp(p.tmpDir, tempPattern)
+	if err != nil {
+		return nil, 0, err
+	}
+	size, err := func() (int64, error) {
+		if err := p.write(archive, plan, base); err != nil {
+			return 0, err
+		}
+		size, err := archive.Seek(0, io.SeekEnd)
+		if err != nil {
+			return 0, err
+		}
+		_, err = archive.Seek(0, io.SeekStart)
+		return size, err
+	}()
+	if err != nil {
+		p.discard(archive)
+		return nil, 0, err
+	}
+	return archive, size, nil
+}
+
+func (p *persister) discard(archive *os.File) {
+	_ = archive.Close()
+	_ = os.Remove(archive.Name())
 }
 
 // limitWriter fails writes past a byte limit.
@@ -518,10 +744,20 @@ func (c *limitWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func (p *persister) write(dst io.Writer, plan *plan) error {
+func (p *persister) write(dst io.Writer, plan *plan, base string) error {
 	buffered := bufio.NewWriterSize(&limitWriter{w: dst, limit: p.maxBytes}, 1<<20)
 	gz, _ := gzip.NewWriterLevel(buffered, gzip.BestSpeed)
 	tw := tar.NewWriter(gz)
+	if base != "" {
+		if err := tw.WriteHeader(&tar.Header{
+			Name: baseName, Typeflag: tar.TypeReg, Mode: 0o600, Format: tar.FormatPAX, Size: int64(len(base)),
+		}); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(tw, base); err != nil {
+			return err
+		}
+	}
 	for _, rel := range plan.changed {
 		if err := p.add(tw, rel); err != nil {
 			return err
@@ -606,10 +842,16 @@ func (zeros) Read(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// presign asks the sidecar for a URL for method on the sandbox's object.
-func (p *persister) presign(ctx context.Context, method string) (string, error) {
+// presign asks the sidecar for a URL for method on one of the sandbox's
+// objects: the base (object "") or the delta. A sidecar that serves no delta
+// answers errNoDelta.
+func (p *persister) presign(ctx context.Context, method, object string) (string, error) {
+	route := p.endpoint + "/presign"
+	if object != "" {
+		route = p.endpoint + "/" + object + "/presign"
+	}
 	body, _ := json.Marshal(map[string]string{"method": method})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint+"/presign", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, route, bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -619,6 +861,9 @@ func (p *persister) presign(ctx context.Context, method string) (string, error) 
 		return "", fmt.Errorf("presign %s: %w", method, err)
 	}
 	defer resp.Body.Close()
+	if object != "" && resp.StatusCode == http.StatusNotFound {
+		return "", errNoDelta
+	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return "", fmt.Errorf("presign %s: %d %s", method, resp.StatusCode, strings.TrimSpace(string(msg)))
@@ -632,8 +877,8 @@ func (p *persister) presign(ctx context.Context, method string) (string, error) 
 	return out.URL, nil
 }
 
-func (p *persister) upload(ctx context.Context, body io.Reader, size int64) (string, error) {
-	url, err := p.presign(ctx, http.MethodPut)
+func (p *persister) upload(ctx context.Context, body io.Reader, size int64, object string) (string, error) {
+	url, err := p.presign(ctx, http.MethodPut, object)
 	if err != nil {
 		return "", err
 	}
@@ -655,14 +900,18 @@ func (p *persister) upload(ctx context.Context, body io.Reader, size int64) (str
 	return resp.Header.Get("ETag"), nil
 }
 
-// restore extracts the last capture over the root. It returns nil, nil when
-// there is none: the first run of a persistent sandbox. S3 answers a missing
-// object 404 only to credentials that may list the bucket; without that it is
-// a 403, which fails the restore rather than risk discarding a capture.
-func (p *persister) restore(ctx context.Context) (*Saved, *applied, error) {
-	url, err := p.presign(ctx, http.MethodGet)
-	if err != nil {
-		return nil, nil, err
+// restore extracts a capture over the root: the base when url is "", else
+// the delta at url, which must build on base. It returns nil, nil when there
+// is none: the first run of a persistent sandbox, or a base with no delta. S3
+// answers a missing object 404 only to credentials that may list the bucket;
+// without that it is a 403, which fails the restore rather than risk
+// discarding a capture.
+func (p *persister) restore(ctx context.Context, url, base string) (*Saved, *applied, error) {
+	if url == "" {
+		var err error
+		if url, err = p.presign(ctx, http.MethodGet, ""); err != nil {
+			return nil, nil, err
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -681,7 +930,7 @@ func (p *persister) restore(ctx context.Context) (*Saved, *applied, error) {
 		return nil, nil, fmt.Errorf("download: %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	counted := &counter{r: resp.Body}
-	done, err := p.extract(counted)
+	done, err := p.extract(counted, base)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -710,7 +959,10 @@ func (c *counter) Read(b []byte) (int, error) {
 // logged and left: the archive was made by this sandbox's own user, so that is
 // a changed image or permission, and one file should not keep the rest of the
 // sandbox from starting.
-func (p *persister) extract(src io.Reader) (*applied, error) {
+//
+// A delta's first entry names the base it builds on: one that names another
+// is refused with errStaleDelta before anything is written.
+func (p *persister) extract(src io.Reader, base string) (*applied, error) {
 	gz, err := gzip.NewReader(src)
 	if err != nil {
 		return nil, fmt.Errorf("open archive: %w", err)
@@ -727,6 +979,19 @@ func (p *persister) extract(src io.Reader) (*applied, error) {
 	var dirs []dirState
 	var deleted []string
 	failed := 0
+	if base != "" {
+		hdr, err := tr.Next()
+		if err != nil {
+			return nil, fmt.Errorf("read archive: %w", err)
+		}
+		named, err := io.ReadAll(io.LimitReader(tr, 1024))
+		if err != nil {
+			return nil, fmt.Errorf("read archive: %w", err)
+		}
+		if hdr.Name != baseName || string(named) != base {
+			return nil, errStaleDelta
+		}
+	}
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
