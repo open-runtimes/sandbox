@@ -223,6 +223,32 @@ ENTRYPOINT ["/usr/local/bin/sandbox"]
 Nothing about the contract is language-specific — the server only ever shells
 out, so whatever is on `PATH` in your image is what `/execute` can run.
 
+## Universal image
+
+[`universal/`](universal) builds `ghcr.io/open-runtimes/sandbox-universal`: one
+Debian (trixie) workspace with the languages and tools people reach for first
+already installed, for platforms that offer a single sandbox image instead of
+an image choice. It carries no agent; the orchestrator copies one in, as for
+any image.
+
+Languages are managed by [mise](https://mise.jdx.dev), from
+[`universal/mise.toml`](universal/mise.toml), and are on the `PATH` of every
+command through mise's shims, so `sh -c` sees them without an rc file:
+
+| | |
+| --- | --- |
+| Languages | Node.js 26, Bun 1.4, Deno 2, Python 3.13, Go 1.27, Rust 1.100 (with rustfmt and clippy) |
+| Package managers | npm, pnpm, yarn, pip, uv, cargo, apt |
+| CLIs | appwrite, gh, git and git-lfs, jq, ripgrep, fd, sqlite3, psql, redis-cli, tmux, vim, nano |
+| Build | gcc, make, cmake, pkg-config and the common `-dev` headers (buildpack-deps) |
+
+A sandbox changes versions with the same tool: `mise use -g node@24` switches
+the default, `mise use python@3.12` pins a project, `mise install java@21` adds
+a language. It runs as root, so `apt-get install` works too.
+
+It versions apart from the agent: CI builds and smoke-tests it on every change
+to `universal/`, and a `universal-vX.Y.Z` tag publishes it multi-arch.
+
 ## Development
 
 ```bash

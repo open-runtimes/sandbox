@@ -1,0 +1,25 @@
+# Tools every sandbox starts with, installed by mise into the image and on the
+# PATH of every command, process and terminal through mise's shims.
+#
+# Versions name a release line, not a patch: a rebuild picks up the line's
+# latest patch. Raise a line here and tag universal-vX.Y.Z to ship it.
+#
+# Users change any of this at runtime: `mise use -g node@24` switches the
+# default, `mise use python@3.12` pins a project, `mise install java` adds a
+# language. A persistent sandbox keeps what they install across stops.
+[tools]
+node = "26"
+bun = "1.4"
+deno = "2"
+python = "3.13"
+uv = "0.13"
+go = "1.27"
+# Rustup's minimal profile: rustc, cargo and the standard library, no docs.
+rust = { version = "1.100", profile = "minimal", components = "rustfmt,clippy" }
+pnpm = "12"
+"npm:yarn" = "1"
+"npm:appwrite-cli" = "29"
+
+[settings]
+# Python from python-build-standalone, never compiled in the sandbox.
+python.compile = false

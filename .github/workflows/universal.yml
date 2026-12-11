@@ -1,0 +1,116 @@
+name: universal
+
+# The universal image (universal/): built and smoke-tested on every change to
+# it, and published to ghcr.io/open-runtimes/sandbox-universal by a
+# universal-vX.Y.Z tag. It versions apart from the agent: a tool bump is a new
+# image, not a new agent.
+on:
+  pull_request:
+    paths:
+      - 'universal/**'
+      - '.github/workflows/universal.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'universal/**'
+      - '.github/workflows/universal.yml'
+    tags: ['universal-v*']
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ${{ github.repository }}-universal
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build agent
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: sandbox:ci
+
+      - name: Build universal image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: universal
+          load: true
+          tags: sandbox-universal:ci
+
+      # Run it the way the orchestrator does: the agent copied in from its own
+      # image, so the tools are checked through the shell commands really use.
+      - name: Smoke test the tools
+        run: |
+          docker create --name agent sandbox:ci
+          docker cp agent:/usr/local/bin/sandbox ./agent
+          docker run -d --name sandbox -p 3000:3000 -v "$PWD/agent:/opt/agent:ro" sandbox-universal:ci /opt/agent
+          for _ in $(seq 1 30); do
+            curl -fsS localhost:3000/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          for tool in node npm pnpm yarn bun deno python pip uv go rustc cargo appwrite mise git gh jq rg psql; do
+            out=$(curl -fsS -X POST localhost:3000/execute -H 'Content-Type: application/json' \
+              -d "{\"command\": \"command -v $tool\"}")
+            echo "$tool: $out"
+            echo "$out" | grep -q '"exitCode":0'
+          done
+
+          # A terminal opens bash, with the same tools.
+          id=$(curl -fsS -X POST localhost:3000/processes -d '{"pty": true}' | sed 's/.*"id":"\([^"]*\)".*/\1/')
+          curl -fsS -X POST "localhost:3000/processes/$id/input" --data-binary $'node -e "process.exit(5)"; exit $?\n'
+          curl -fsS "localhost:3000/processes/$id/output?follow=true" >/dev/null
+          curl -fsS "localhost:3000/processes/$id" | grep -q '"exitCode":5'
+
+      - name: Container logs
+        if: always()
+        run: docker logs sandbox || true
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/universal-v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          tags: |
+            type=match,pattern=universal-v(.*),group=1
+            type=match,pattern=universal-v(\d+\.\d+),group=1
+            # A pre-release tag (universal-v1.0.0-rc.1) must not become latest.
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-rc') }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: universal
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
