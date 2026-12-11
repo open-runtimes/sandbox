@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -524,7 +526,7 @@ func (p *persister) entries(from string, visit func(rel string, d fs.DirEntry) e
 // untracked reports whether a root-relative path is never captured: a
 // skipped path, this binary, or a capture's own temporary file.
 func (p *persister) untracked(rel string) bool {
-	if p.skipped(rel) || strings.HasPrefix(rel, syncPrefix) {
+	if p.skipped(rel) || isMarker(rel) {
 		return true
 	}
 	abs := filepath.Join(p.root, filepath.FromSlash(rel))
@@ -560,6 +562,32 @@ type plan struct {
 // is at or after the threshold, or when neither the image nor the base has
 // it. A deletion is a path the image or the base has and the walk did not
 // find, listed only where its parent is still there.
+// syncPrefix names the tracker's sync markers, made and removed at the root.
+// A marker is the prefix and 32 random hex digits, so no path a program
+// writes is mistaken for one.
+const syncPrefix = ".sandbox-persist-sync-"
+
+// newMarker names a new sync marker.
+func newMarker() string {
+	id := make([]byte, 16)
+	_, _ = rand.Read(id) // never fails on Linux
+	return syncPrefix + hex.EncodeToString(id)
+}
+
+// isMarker reports whether rel is a sync marker at the root.
+func isMarker(rel string) bool {
+	id, ok := strings.CutPrefix(rel, syncPrefix)
+	if !ok || len(id) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+// errUnseenLinks is a tracked plan finding a changed file with a name the
+// tracker did not see written: only a walk finds that name.
+var errUnseenLinks = errors.New("changed file has names the tracker did not see")
+
 // fullWalkEvery bounds how long captures trust the tracker alone. A file
 // written only through a shared mapping and never closed raises no event; a
 // full walk this often still finds it.
@@ -574,7 +602,9 @@ func (p *persister) plan(b *base) (*plan, bool, error) {
 	p.aside = aside
 	if p.track.usable() && time.Since(p.walkedAt) < fullWalkEvery {
 		out, err := p.planTracked(b, aside)
-		return out, true, err
+		if !errors.Is(err, errUnseenLinks) {
+			return out, true, err
+		}
 	}
 	out, err := p.planWalk(b)
 	if err == nil {
@@ -740,6 +770,11 @@ func (p *persister) planTracked(b *base, taken map[string]struct{}) (*plan, erro
 	out := &plan{}
 	h := fnv.New64a()
 	var missing []string
+	// names counts the candidates naming each multiply linked inode, and
+	// linked holds the changed ones: a write through one name raises no
+	// event for the others, so every name must be a candidate.
+	names := map[uint64]uint64{}
+	linked := map[uint64]uint64{}
 	for _, rel := range order {
 		var info fs.FileInfo
 		if isDir(path.Dir(rel)) {
@@ -753,13 +788,25 @@ func (p *persister) planTracked(b *base, taken map[string]struct{}) (*plan, erro
 			}
 			continue
 		}
+		ino, nlink := linksOf(info)
+		if nlink > 1 && !info.IsDir() {
+			names[ino]++
+		}
 		cur := p.stat(rel, info)
 		if cur.ctime < since && (p.image[rel] || (b != nil && b.paths[rel])) {
 			continue
 		}
+		if nlink > 1 && !info.IsDir() {
+			linked[ino] = nlink
+		}
 		out.changed = append(out.changed, rel)
 		out.states = append(out.states, cur)
 		writeDigest(h, rel, cur)
+	}
+	for ino, nlink := range linked {
+		if names[ino] < nlink {
+			return nil, errUnseenLinks
+		}
 	}
 	for _, rel := range missing {
 		if !deletedAncestor(rel, known, isDir) && !p.present(rel, since) {

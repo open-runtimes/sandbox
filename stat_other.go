@@ -11,3 +11,6 @@ func statOf(info fs.FileInfo) fileState {
 	mtime := info.ModTime().UnixNano()
 	return fileState{mode: info.Mode(), size: info.Size(), mtime: mtime, ctime: mtime}
 }
+
+// linksOf is Linux-only: off Linux there is no tracker to need it.
+func linksOf(fs.FileInfo) (ino, nlink uint64) { return 0, 1 }

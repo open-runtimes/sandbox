@@ -6,8 +6,6 @@ import "errors"
 
 // tracker exists only on Linux, which has inotify; elsewhere every capture
 // walks.
-// syncPrefix names the Linux tracker's sync markers.
-const syncPrefix = ".sandbox-persist-sync-"
 
 type tracker struct{}
 

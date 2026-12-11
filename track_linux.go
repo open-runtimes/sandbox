@@ -8,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,12 +56,8 @@ type tracker struct {
 	// Sync markers: events are read in the background, so a plan first
 	// writes a marker at the root and waits for its event, which the kernel
 	// queues after every earlier one.
-	marks   int
 	waiting map[string]chan struct{}
 }
-
-// syncPrefix names the sync markers, made and removed at the root.
-const syncPrefix = ".sandbox-persist-sync-"
 
 // syncTimeout bounds the wait for a marker's event; past it the tracker
 // counts events as lost, and the plan walks.
@@ -104,6 +99,9 @@ func (t *tracker) watch(rel string) {
 
 // started marks the tracker complete: every directory start listed is watched.
 func (t *tracker) started() {
+	if t == nil {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.seed, t.seeded = t.lost, true
@@ -160,7 +158,7 @@ func (t *tracker) event(wd int32, mask uint32, name string) (string, chan struct
 	if !ok {
 		return "", nil
 	}
-	if dir == "." && strings.HasPrefix(name, syncPrefix) {
+	if dir == "." && isMarker(name) {
 		done, ok := t.waiting[name]
 		if ok {
 			delete(t.waiting, name)
@@ -178,14 +176,15 @@ func (t *tracker) event(wd int32, mask uint32, name string) (string, chan struct
 	if dir != "." {
 		rel = dir + "/" + name
 	}
+	if mask&(syscall.IN_CREATE|syscall.IN_DELETE|syscall.IN_MOVED_FROM|syscall.IN_MOVED_TO) != 0 && dir != "." {
+		// Adding or removing a name moves the directory's own times, even
+		// when the name itself is never captured.
+		t.dirty[dir] = struct{}{}
+	}
 	if t.skip(rel) {
 		return "", nil
 	}
 	t.dirty[rel] = struct{}{}
-	if mask&(syscall.IN_CREATE|syscall.IN_DELETE|syscall.IN_MOVED_FROM|syscall.IN_MOVED_TO) != 0 && dir != "." {
-		// Adding or removing a name moves the directory's own times.
-		t.dirty[dir] = struct{}{}
-	}
 	if mask&syscall.IN_ISDIR != 0 && mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) != 0 {
 		return rel, nil
 	}
@@ -247,15 +246,16 @@ func (t *tracker) sync() {
 	if t == nil {
 		return
 	}
-	t.mu.Lock()
-	t.marks++
-	name := syncPrefix + strconv.Itoa(t.marks)
+	name := newMarker()
 	done := make(chan struct{})
+	t.mu.Lock()
 	t.waiting[name] = done
 	t.mu.Unlock()
 	abs := filepath.Join(t.root, name)
-	err := os.WriteFile(abs, nil, 0o600)
+	// O_EXCL: a name that somehow exists is never truncated or removed.
+	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
+		_ = f.Close()
 		_ = os.Remove(abs)
 		select {
 		case <-done:

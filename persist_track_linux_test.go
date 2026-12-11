@@ -195,3 +195,78 @@ func TestUnescapeMount(t *testing.T) {
 		}
 	}
 }
+
+// Replacing a path that is never captured still moves its directory's times,
+// which a capture keeps.
+func TestTracker_SkippedChildMovesItsDirectory(t *testing.T) {
+	t.Parallel()
+	p, root := trackedSession(t)
+	writeFile(t, root, "etc/hosts", "127.0.0.1 sandbox\n")
+	walked, err := p.planWalk(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(walked.changed, "etc") {
+		t.Fatalf("the walk does not keep etc: %v", walked.changed)
+	}
+	samePlan(t, p, nil)
+}
+
+// A write through one name of an image file with two names raises no event
+// for the other: the capture walks, and keeps both.
+func TestTracker_UnseenLinkFallsBackToTheWalk(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore(t)
+	root := image(t)
+	if err := os.Link(filepath.Join(root, "etc/config"), filepath.Join(root, "usr/config")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	p := testPersister(t, root, store)
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "etc/config", "edited\n")
+
+	out, tracked, err := p.plan(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tracked {
+		t.Fatal("planned from the tracker with a name it never saw written")
+	}
+	if !slices.Contains(out.changed, "usr/config") || !slices.Contains(out.changed, "etc/config") {
+		t.Fatalf("changed %v, want both names", out.changed)
+	}
+}
+
+// Links made in the session are all seen, so they stay tracked.
+func TestTracker_LinksMadeInTheSessionStayTracked(t *testing.T) {
+	t.Parallel()
+	p, root := trackedSession(t)
+	writeFile(t, root, "workspace/store/blob", "content")
+	if err := os.MkdirAll(filepath.Join(root, "workspace/app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "workspace/store/blob"), filepath.Join(root, "workspace/app/blob")); err != nil {
+		t.Fatal(err)
+	}
+	samePlan(t, p, nil)
+}
+
+func TestIsMarker(t *testing.T) {
+	t.Parallel()
+	if !isMarker(newMarker()) {
+		t.Fatal("a new marker is not a marker")
+	}
+	for _, rel := range []string{
+		syncPrefix + "1",
+		syncPrefix + "notes.txt",
+		"workspace/" + newMarker(),
+		syncPrefix + "zz" + newMarker()[len(syncPrefix)+2:],
+	} {
+		if isMarker(rel) {
+			t.Errorf("%q is taken for a marker", rel)
+		}
+	}
+}
