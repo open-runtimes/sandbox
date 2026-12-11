@@ -143,23 +143,32 @@ resume: the workspace, `HOME`, and anything installed into the image's own
 paths (`apt install`, `pip install`, `npm install -g`). Memory is not kept, so
 processes start again on resume.
 
-1. **At start, before serving**, the server records what the image contains,
-   then downloads the last capture and applies it. With no capture yet it is a
-   first run. A download that fails stops the server from starting, because a
-   sandbox serving an empty filesystem would save over its only capture.
-2. **A capture** walks the filesystem and archives what differs from the image
-   (new and changed files, directories and symlinks, compared by size, times,
-   mode and owner), plus a list of the image's paths that were deleted, as one
-   gzipped tar. It is cumulative against the image, so each capture replaces
-   the last one whole.
+1. **At start, before serving**, the server lists the image's paths and
+   notes the filesystem time, then downloads the last capture and applies it.
+   With no capture yet it is a first run. A download that fails stops the
+   server from starting, because a sandbox serving an empty filesystem would
+   save over its only capture.
+2. **A capture** walks the filesystem and archives what changed since start (a
+   path whose change time is at or after it, or one the image lacks: new and
+   changed files, directories and symlinks), plus a list of the image's paths
+   that were deleted, as one gzipped tar. It is cumulative against the image,
+   so each full capture replaces the last one whole.
 3. **Captures run** on `POST /persist` and every `SANDBOX_PERSIST_INTERVAL` in
    the background. One with nothing new since the last upload uploads nothing.
+4. **Deltas.** Where the sidecar also serves a delta object, a capture after
+   the first full one (the base) uploads only what changed since the base,
+   over the previous delta, and a resume applies the base and then the delta.
+   A delta names the base it builds on, so one left over an older base is
+   never applied. When a delta would be half the base or more, the capture
+   uploads a new base instead.
 
 It is done from inside the sandbox because under gVisor the root filesystem's
 writes live in the sandbox's own overlay, which the host cannot read as files.
 The server holds no storage credentials: it asks
 `$SANDBOX_PERSIST_ENDPOINT/presign` (the workload sidecar, on the pod's
-loopback) for a pre-signed URL for the one object it persists to.
+loopback) for a pre-signed URL for the base, and
+`$SANDBOX_PERSIST_ENDPOINT/delta/presign` for the delta. A sidecar that answers
+`404` there serves no delta, and every capture is a full one.
 
 Never captured or restored: `/proc`, `/sys`, `/dev`, `/run`, `/var/run`,
 `/var/cache`, `/var/lib/apt/lists`, the files the container runtime writes
