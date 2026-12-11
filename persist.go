@@ -584,6 +584,9 @@ func isMarker(rel string) bool {
 	return err == nil
 }
 
+// inode identifies a file across the filesystems under the root.
+type inode struct{ dev, ino uint64 }
+
 // errUnseenLinks is a tracked plan finding a changed file with a name the
 // tracker did not see written: only a walk finds that name.
 var errUnseenLinks = errors.New("changed file has names the tracker did not see")
@@ -773,8 +776,8 @@ func (p *persister) planTracked(b *base, taken map[string]struct{}) (*plan, erro
 	// names counts the candidates naming each multiply linked inode, and
 	// linked holds the changed ones: a write through one name raises no
 	// event for the others, so every name must be a candidate.
-	names := map[uint64]uint64{}
-	linked := map[uint64]uint64{}
+	names := map[inode]uint64{}
+	linked := map[inode]uint64{}
 	for _, rel := range order {
 		var info fs.FileInfo
 		if isDir(path.Dir(rel)) {

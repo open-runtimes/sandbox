@@ -13,4 +13,4 @@ func statOf(info fs.FileInfo) fileState {
 }
 
 // linksOf is Linux-only: off Linux there is no tracker to need it.
-func linksOf(fs.FileInfo) (ino, nlink uint64) { return 0, 1 }
+func linksOf(fs.FileInfo) (id inode, nlink uint64) { return inode{}, 1 }
