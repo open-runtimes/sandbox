@@ -109,7 +109,7 @@ func TestMakeWorkspace_RefusesATargetInsideTheWorkspace(t *testing.T) {
 	t.Parallel()
 	ws := filepath.Join(t.TempDir(), "workspace")
 	writeFile(t, ws, "keep", "x")
-	for _, target := range []string{ws, filepath.Join(ws, "inner")} {
+	for _, target := range []string{ws, filepath.Join(ws, "inner"), filepath.Join(ws, "..inner")} {
 		if err := makeWorkspace(ws, target); err == nil {
 			t.Errorf("target %s: want an error", target)
 		}
@@ -151,5 +151,18 @@ func TestPersist_WorkspaceExclusionsCoverTheTarget(t *testing.T) {
 	}
 	if p.skipped("sandbox/workspace/src/main.go") {
 		t.Error("only the excluded paths are skipped")
+	}
+}
+
+// A sibling whose name starts with ".." is outside the workspace.
+func TestMakeWorkspace_AcceptsASiblingNamedLikeAParent(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ws, target := filepath.Join(dir, "workspace"), filepath.Join(dir, "..volume")
+	if err := makeWorkspace(ws, target); err != nil {
+		t.Fatal(err)
+	}
+	if dest, err := os.Readlink(ws); err != nil || dest != target {
+		t.Fatalf("workspace links to %q (%v), want %q", dest, err, target)
 	}
 }

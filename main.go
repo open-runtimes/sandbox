@@ -120,7 +120,9 @@ func makeWorkspace(workspace, target string) error {
 	if err != nil {
 		return err
 	}
-	if rel, err := filepath.Rel(absWorkspace, absTarget); err != nil || rel == "." || !strings.HasPrefix(rel, "..") {
+	rel, err := filepath.Rel(absWorkspace, absTarget)
+	outside := err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	if !outside {
 		return fmt.Errorf("target %s is inside the workspace %s", target, workspace)
 	}
 	if err := os.MkdirAll(target, 0o755); err != nil {
