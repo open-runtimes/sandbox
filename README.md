@@ -193,6 +193,7 @@ bucket. Without `s3:ListBucket` a first run gets `403`, which fails the start.
 | Variable | Default | |
 | --- | --- | --- |
 | `SANDBOX_WORKSPACE` | `/workspace` | working directory for exec, root for `/files` |
+| `SANDBOX_WORKSPACE_TARGET` | — | makes the workspace a link to this directory, created if missing; a capture saved before the link restores its workspace paths there |
 | `SANDBOX_PORT` | `3000` | listen port |
 | `SANDBOX_SHELL` | `/bin/sh` | shell commands and processes run through |
 | `SANDBOX_TERMINAL_SHELL` | — | shell a terminal without a `command` opens; unset, `bash` when it is on the `PATH`, else `SANDBOX_SHELL` |
