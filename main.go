@@ -17,6 +17,17 @@ import (
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
+	// In a warm pod the agent starts before its claim, to list the image
+	// while it waits. Everything below reads the claim's environment.
+	var listed *persister
+	if fifo := os.Getenv(envWarmFIFO); fifo != "" {
+		var err error
+		if listed, err = warm(log, fifo, idlePersister(log)); err != nil {
+			log.Error("warm", "error", err)
+			os.Exit(1)
+		}
+	}
+
 	workspace := env("SANDBOX_WORKSPACE", "/workspace")
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
 		log.Error("create workspace", "path", workspace, "error", err)
@@ -29,7 +40,15 @@ func main() {
 	// A persistent sandbox restores before it serves: the first command must
 	// see its files, and a failed restore must not leave an empty sandbox
 	// that would save over its only capture.
-	persist, err := newPersister(log)
+	var persist *persister
+	var err error
+	if listed != nil {
+		if persist, err = listed.configure(); persist == nil {
+			listed.track.close()
+		}
+	} else {
+		persist, err = newPersister(log)
+	}
 	if err != nil {
 		log.Error("persist config", "error", err)
 		os.Exit(1)

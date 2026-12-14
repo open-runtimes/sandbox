@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -136,6 +137,7 @@ type persister struct {
 	// containers of the pod can write to, unseen by inotify in here.
 	volatile []string
 	walkedAt time.Time           // the last full walk, or start
+	listed   time.Duration       // how long the image listing took
 	aside    map[string]struct{} // what the current plan took from track
 
 	mu         sync.Mutex // one capture at a time
@@ -203,6 +205,28 @@ func set(paths []string) map[string]bool {
 // newPersister reads its configuration from the environment. It returns nil
 // for a sandbox that is not persistent.
 func newPersister(log *slog.Logger) (*persister, error) {
+	return idlePersister(log).configure()
+}
+
+// idlePersister is a persister the environment has not configured yet: it
+// can list the image, while a warm pod waits for its claim, but it has
+// nowhere to save to.
+func idlePersister(log *slog.Logger) *persister {
+	self, _ := os.Executable()
+	return &persister{
+		root:   "/",
+		skip:   defaultSkip(),
+		tmpDir: os.TempDir(),
+		self:   self,
+		client: &http.Client{},
+		log:    log,
+	}
+}
+
+// configure reads where and what to save from the environment, which a warm
+// pod learns only from its claim. It returns nil for a sandbox that is not
+// persistent.
+func (p *persister) configure() (*persister, error) {
 	endpoint := os.Getenv("SANDBOX_PERSIST_ENDPOINT")
 	if endpoint == "" {
 		return nil, nil
@@ -217,24 +241,19 @@ func newPersister(log *slog.Logger) (*persister, error) {
 			skip = append(skip, p)
 		}
 	}
-	self, _ := os.Executable()
-	return &persister{
-		endpoint: strings.TrimSuffix(endpoint, "/"),
-		root:     "/",
-		skip:     skip,
-		maxBytes: maxBytes,
-		tmpDir:   os.TempDir(),
-		self:     self,
-		client:   &http.Client{},
-		log:      log,
-	}, nil
+	p.endpoint = strings.TrimSuffix(endpoint, "/")
+	p.maxBytes = maxBytes
+	p.skip = skip
+	p.tmpDir = os.TempDir()
+	return p, nil
 }
 
-// start lists the image and restores the last capture. It must finish
-// before the sandbox serves: a sandbox that serves an empty filesystem after
-// a failed restore would overwrite its only capture with nothing on its next
-// save, so a failed restore fails the start.
-func (p *persister) start(ctx context.Context) error {
+// prepare lists the image, before anything in the sandbox runs. A warm pod
+// does it while it waits for a claim, which then does not wait for it.
+//
+// The tracker is not started here: its events wait in the inotify queue, and
+// start runs it once the claim's exclusions are known.
+func (p *persister) prepare() error {
 	began := time.Now()
 	since, err := p.clock()
 	if err != nil {
@@ -243,22 +262,46 @@ func (p *persister) start(ctx context.Context) error {
 	p.since = since
 	if track, err := newTracker(p.root, p.untracked); err == nil {
 		p.track = track
-		go track.run()
 	} else {
 		p.log.Info("persist: changes not tracked, every capture walks", "error", err)
 	}
 	image, err := p.list()
 	if err != nil {
+		p.track.close()
+		p.track = nil
 		return fmt.Errorf("list image: %w", err)
 	}
 	p.image = image
 	p.track.started()
 	p.walkedAt = time.Now()
-	p.volatile = p.mounts()
-	p.log.Info("persist image listed", "paths", len(image), "tracked", p.track.usable(),
-		"volatile", p.volatile, "procs", runtime.GOMAXPROCS(0), "millis", time.Since(began).Milliseconds())
+	p.listed = time.Since(began)
+	return nil
+}
 
-	began = time.Now()
+// start restores the last capture, after listing the image unless prepare
+// already did. It must finish before the sandbox serves: a sandbox that
+// serves an empty filesystem after a failed restore would overwrite its only
+// capture with nothing on its next save, so a failed restore fails the start.
+func (p *persister) start(ctx context.Context) error {
+	ahead := p.image != nil
+	if !ahead {
+		if err := p.prepare(); err != nil {
+			return err
+		}
+	}
+	// A listing made ahead of the claim used the default exclusions; what the
+	// claim excludes was never the image's.
+	maps.DeleteFunc(p.image, func(rel string, _ bool) bool { return p.untracked(rel) })
+	if p.track != nil {
+		go p.track.run()
+	}
+	// Read now, not when listed: a claim mounts its artifacts before it starts
+	// the agent.
+	p.volatile = p.mounts()
+	p.log.Info("persist image listed", "paths", len(p.image), "tracked", p.track.usable(),
+		"volatile", p.volatile, "ahead", ahead, "millis", p.listed.Milliseconds())
+
+	began := time.Now()
 	deltaURL, err := p.presign(ctx, http.MethodGet, deltaObject)
 	switch {
 	case errors.Is(err, errNoDelta):
@@ -285,7 +328,7 @@ func (p *persister) start(ctx context.Context) error {
 
 	// Read after the base is down and before its delta goes on: what the
 	// delta writes then counts as changed since the base, as it was.
-	since, err = p.nextTick()
+	since, err := p.nextTick()
 	if err != nil {
 		return fmt.Errorf("read filesystem clock: %w", err)
 	}
