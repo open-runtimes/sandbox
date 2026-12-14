@@ -13,9 +13,10 @@ import (
 )
 
 // envWarmFIFO names the pool's activation FIFO when the pool shim starts the
-// agent in a warm pod, before any claim. The agent then lists the image while
-// the pod waits, and reads its claim from the FIFO in the shim's place.
-const envWarmFIFO = "SANDBOX_WARM_FIFO"
+// agent in a warm pod, before any claim (the orchestrator's
+// POOL_SHIM_PREWARM). The agent then lists the image while the pod waits, and
+// reads its claim from the FIFO in the shim's place.
+const envWarmFIFO = "POOL_SHIM_FIFO"
 
 // activation is what a claim writes to the FIFO: the pool shim's payload.
 type activation struct {
