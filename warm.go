@@ -32,20 +32,29 @@ type activation struct {
 // A claim that runs a command other than this agent gets what the shim would
 // have given it: the agent execs it and does not return.
 func warm(log *slog.Logger, fifo string, p *persister) (*persister, error) {
+	// Open before listing, and for writing too: the sidecar's open of the
+	// write end then succeeds at once, and a claim that arrives during the
+	// listing waits in the pipe instead of timing out its open. Holding a
+	// write end also means a read waits for the claim instead of ending.
+	f, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
 	if err := p.prepare(); err != nil {
 		log.Warn("persist: image not listed ahead of the claim", "error", err)
 		p = nil
 	}
 	log.Info("warm and waiting for a claim", "listed", p != nil)
-	act, err := awaitActivation(fifo)
-	if err != nil {
+	var act activation
+	if err := json.NewDecoder(f).Decode(&act); err != nil {
 		return nil, err
 	}
 	if !runsSelf(act.Command) {
 		if p != nil {
 			p.track.close()
 		}
-		return nil, execActivation(act)
+		return nil, execActivation(&act)
 	}
 	if err := os.Unsetenv(envWarmFIFO); err != nil {
 		return nil, err
@@ -61,21 +70,6 @@ func warm(log *slog.Logger, fifo string, p *persister) (*persister, error) {
 		}
 	}
 	return p, nil
-}
-
-// awaitActivation reads one activation from the FIFO. Opening it blocks until
-// the sidecar opens its write end, so the wait costs nothing.
-func awaitActivation(fifo string) (*activation, error) {
-	f, err := os.Open(fifo)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	var act activation
-	if err := json.NewDecoder(f).Decode(&act); err != nil {
-		return nil, err
-	}
-	return &act, nil
 }
 
 // runsSelf reports whether a claim's command is this agent, as the
