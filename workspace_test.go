@@ -119,6 +119,19 @@ func TestMakeWorkspace_RefusesATargetInsideTheWorkspace(t *testing.T) {
 	}
 }
 
+// Containment holds however the two paths are written.
+func TestMakeWorkspace_RefusesANestedTargetGivenRelativeAndAbsolute(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFile(t, filepath.Join(dir, "workspace"), "keep", "x")
+	if err := makeWorkspace("workspace", filepath.Join(dir, "workspace", "inner")); err == nil {
+		t.Fatal("want an error for a nested target")
+	}
+	if !exists(filepath.Join(dir, "workspace"), "keep") {
+		t.Fatal("a refused target must leave the workspace alone")
+	}
+}
+
 // An exclusion named through the workspace covers the same files under the
 // target, where the capture finds them.
 func TestPersist_WorkspaceExclusionsCoverTheTarget(t *testing.T) {

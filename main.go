@@ -112,7 +112,15 @@ func makeWorkspace(workspace, target string) error {
 		return os.MkdirAll(workspace, 0o755)
 	}
 	// Replacing the workspace with a link would remove a target inside it.
-	if rel, err := filepath.Rel(filepath.Clean(workspace), filepath.Clean(target)); err == nil && (rel == "." || !strings.HasPrefix(rel, "..")) {
+	absWorkspace, err := filepath.Abs(workspace)
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(absWorkspace, absTarget); err != nil || rel == "." || !strings.HasPrefix(rel, "..") {
 		return fmt.Errorf("target %s is inside the workspace %s", target, workspace)
 	}
 	if err := os.MkdirAll(target, 0o755); err != nil {
