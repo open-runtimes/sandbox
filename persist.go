@@ -253,6 +253,13 @@ func (p *persister) configure() (*persister, error) {
 	if target := os.Getenv(envWorkspaceTarget); target != "" {
 		p.moved.from = strings.Trim(filepath.Clean(env(envWorkspace, defaultWorkspace)), "/")
 		p.moved.to = strings.Trim(filepath.Clean(target), "/")
+		// An exclusion named through the workspace means the files the
+		// capture finds under the target.
+		for _, s := range skip {
+			if moved, ok := p.relocate(s, false); ok && moved != s {
+				p.skip = append(p.skip, moved)
+			}
+		}
 	}
 	return p, nil
 }

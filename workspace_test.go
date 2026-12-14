@@ -103,3 +103,40 @@ func TestPersist_NeverRestoresTheWorkspaceLink(t *testing.T) {
 		t.Fatalf("workspace links to %q, want %q", dest, target)
 	}
 }
+
+// A target the link would replace is refused before anything is removed.
+func TestMakeWorkspace_RefusesATargetInsideTheWorkspace(t *testing.T) {
+	t.Parallel()
+	ws := filepath.Join(t.TempDir(), "workspace")
+	writeFile(t, ws, "keep", "x")
+	for _, target := range []string{ws, filepath.Join(ws, "inner")} {
+		if err := makeWorkspace(ws, target); err == nil {
+			t.Errorf("target %s: want an error", target)
+		}
+	}
+	if !exists(ws, "keep") {
+		t.Fatal("a refused target must leave the workspace alone")
+	}
+}
+
+// An exclusion named through the workspace covers the same files under the
+// target, where the capture finds them.
+func TestPersist_WorkspaceExclusionsCoverTheTarget(t *testing.T) {
+	t.Setenv("SANDBOX_PERSIST_ENDPOINT", "http://sidecar")
+	t.Setenv("SANDBOX_PERSIST_EXCLUDE", "/workspace/node_modules,/root/.cache")
+	t.Setenv(envWorkspace, "/workspace")
+	t.Setenv(envWorkspaceTarget, "/sandbox/workspace")
+
+	p, err := idlePersister(slog.New(slog.DiscardHandler)).configure()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"workspace/node_modules/x", "sandbox/workspace/node_modules/x", "root/.cache/y"} {
+		if !p.skipped(rel) {
+			t.Errorf("%s should be skipped", rel)
+		}
+	}
+	if p.skipped("sandbox/workspace/src/main.go") {
+		t.Error("only the excluded paths are skipped")
+	}
+}

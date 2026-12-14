@@ -6,11 +6,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -108,6 +110,10 @@ func main() {
 func makeWorkspace(workspace, target string) error {
 	if target == "" {
 		return os.MkdirAll(workspace, 0o755)
+	}
+	// Replacing the workspace with a link would remove a target inside it.
+	if rel, err := filepath.Rel(filepath.Clean(workspace), filepath.Clean(target)); err == nil && (rel == "." || !strings.HasPrefix(rel, "..")) {
+		return fmt.Errorf("target %s is inside the workspace %s", target, workspace)
 	}
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		return err
