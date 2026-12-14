@@ -6,12 +6,21 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
+)
+
+const (
+	envWorkspace       = "SANDBOX_WORKSPACE"
+	envWorkspaceTarget = "SANDBOX_WORKSPACE_TARGET"
+	defaultWorkspace   = "/workspace"
 )
 
 func main() {
@@ -28,9 +37,13 @@ func main() {
 		}
 	}
 
-	workspace := env("SANDBOX_WORKSPACE", "/workspace")
-	if err := os.MkdirAll(workspace, 0o755); err != nil {
-		log.Error("create workspace", "path", workspace, "error", err)
+	workspace := env(envWorkspace, defaultWorkspace)
+	// With a target, the workspace is a link to it: the volume sits elsewhere,
+	// and a mount inside it, made after the container started, shows through
+	// at the path users know.
+	target := os.Getenv(envWorkspaceTarget)
+	if err := makeWorkspace(workspace, target); err != nil {
+		log.Error("create workspace", "path", workspace, "target", target, "error", err)
 		os.Exit(1)
 	}
 
@@ -89,6 +102,42 @@ func main() {
 		log.Error("serve", "error", err)
 		os.Exit(1)
 	}
+}
+
+// makeWorkspace creates the workspace directory, or with a target, creates
+// the target and points the workspace at it. Whatever the image had at the
+// workspace is replaced, as a volume mounted there would have hidden it.
+func makeWorkspace(workspace, target string) error {
+	if target == "" {
+		return os.MkdirAll(workspace, 0o755)
+	}
+	// Replacing the workspace with a link would remove a target inside it.
+	absWorkspace, err := filepath.Abs(workspace)
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absWorkspace, absTarget)
+	outside := err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	if !outside {
+		return fmt.Errorf("target %s is inside the workspace %s", target, workspace)
+	}
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		return err
+	}
+	if dest, err := os.Readlink(workspace); err == nil && dest == target {
+		return nil
+	}
+	if err := os.RemoveAll(workspace); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(workspace), 0o755); err != nil {
+		return err
+	}
+	return os.Symlink(target, workspace)
 }
 
 func env(key, fallback string) string {

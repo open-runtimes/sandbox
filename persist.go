@@ -124,8 +124,13 @@ type persister struct {
 	maxBytes int64 // 0 = no cap
 	tmpDir   string
 	self     string // this binary, never overwritten by a restore
-	client   *http.Client
-	log      *slog.Logger
+	// moved is where a capture's names under the workspace now restore to,
+	// both root-relative, when the workspace is a link into its volume: an
+	// archive saved while the workspace was the volume itself still lands in
+	// it. Empty when the workspace is not linked.
+	moved  struct{ from, to string }
+	client *http.Client
+	log    *slog.Logger
 
 	image map[string]bool // the image's paths, root-relative, as start found them
 	since int64           // change time, in nanoseconds, from which a path counts as changed
@@ -245,7 +250,34 @@ func (p *persister) configure() (*persister, error) {
 	p.maxBytes = maxBytes
 	p.skip = skip
 	p.tmpDir = os.TempDir()
+	if target := os.Getenv(envWorkspaceTarget); target != "" {
+		p.moved.from = strings.Trim(filepath.Clean(env(envWorkspace, defaultWorkspace)), "/")
+		p.moved.to = strings.Trim(filepath.Clean(target), "/")
+		// An exclusion named through the workspace means the files the
+		// capture finds under the target.
+		for _, s := range skip {
+			if moved, ok := p.relocate(s, false); ok && moved != s {
+				p.skip = append(p.skip, moved)
+			}
+		}
+	}
 	return p, nil
+}
+
+// relocate maps a capture's name under the linked workspace onto the link's
+// target. The link is the agent's to make, never restored: a symlink entry
+// for it is dropped (ok false), and a directory entry for it names the target.
+func (p *persister) relocate(rel string, symlink bool) (string, bool) {
+	from := p.moved.from
+	switch {
+	case from == "":
+		return rel, true
+	case rel == from:
+		return p.moved.to, !symlink
+	case strings.HasPrefix(rel, from+"/"):
+		return p.moved.to + rel[len(from):], true
+	}
+	return rel, true
 }
 
 // prepare lists the image, before anything in the sandbox runs. A warm pod
@@ -1416,6 +1448,9 @@ func (p *persister) extract(src io.Reader, base string) (*applied, error) {
 		if !ok || p.skipped(rel) {
 			continue
 		}
+		if rel, ok = p.relocate(rel, hdr.Typeflag == tar.TypeSymlink); !ok {
+			continue
+		}
 		abs := filepath.Join(p.root, rel)
 		if abs == p.self {
 			continue
@@ -1443,6 +1478,12 @@ func (p *persister) extract(src io.Reader, base string) (*applied, error) {
 		if !ok || p.skipped(rel) {
 			continue
 		}
+		// The image's own workspace directory reads as deleted once the link
+		// replaces it; that never deletes what the link points at.
+		if p.moved.from != "" && rel == p.moved.from {
+			continue
+		}
+		rel, _ = p.relocate(rel, false)
 		done.deleted = append(done.deleted, rel)
 		// RemoveAll never follows the final name, but it resolves the ones
 		// before it: a symlink there would delete outside the root.
