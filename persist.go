@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -255,7 +256,7 @@ func (p *persister) start(ctx context.Context) error {
 	p.walkedAt = time.Now()
 	p.volatile = p.mounts()
 	p.log.Info("persist image listed", "paths", len(image), "tracked", p.track.usable(),
-		"volatile", p.volatile, "millis", time.Since(began).Milliseconds())
+		"volatile", p.volatile, "procs", runtime.GOMAXPROCS(0), "millis", time.Since(began).Milliseconds())
 
 	began = time.Now()
 	deltaURL, err := p.presign(ctx, http.MethodGet, deltaObject)
@@ -1095,7 +1096,11 @@ func (c *limitWriter) Write(b []byte) (int, error) {
 
 func (p *persister) write(dst io.Writer, plan *plan, base string) error {
 	buffered := bufio.NewWriterSize(&limitWriter{w: dst, limit: p.maxBytes}, 1<<20)
-	gz, _ := gzip.NewWriterLevel(buffered, gzip.BestSpeed)
+	gz, err := newGzipWriter(buffered, gzip.BestSpeed)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
 	tw := tar.NewWriter(gz)
 	if base != "" {
 		if err := tw.WriteHeader(&tar.Header{
@@ -1316,10 +1321,17 @@ func (p *persister) extract(src io.Reader, base string) (*applied, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open archive: %w", err)
 	}
+	var archive io.Reader = gz
+	// With a core to spare, decompress while the files are written.
+	if runtime.GOMAXPROCS(0) > 1 {
+		ahead := readAhead(gz)
+		defer ahead.Close()
+		archive = ahead
+	}
 	done := &applied{}
 	// Directories known to exist, so each entry need not stat its parents.
 	made := map[string]bool{}
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(archive)
 	type dirState struct {
 		abs   string
 		mode  fs.FileMode
