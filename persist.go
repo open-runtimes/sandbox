@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -142,6 +143,7 @@ type persister struct {
 	// containers of the pod can write to, unseen by inotify in here.
 	volatile []string
 	walkedAt time.Time           // the last full walk, or start
+	walked   string              // why the last plan walked, empty when it was tracked
 	listed   time.Duration       // how long the image listing took
 	aside    map[string]struct{} // what the current plan took from track
 
@@ -326,6 +328,13 @@ func (p *persister) start(ctx context.Context) error {
 	maps.DeleteFunc(p.image, func(rel string, _ bool) bool { return p.untracked(rel) })
 	if p.track != nil {
 		go p.track.run()
+	}
+	if ahead {
+		// The bound on trusting the tracker runs from the claim, not from the
+		// listing: a warm pod runs nothing that writes while it waits, and it
+		// can wait for longer than the bound, which made every capture of a
+		// claimed pod walk.
+		p.walkedAt = time.Now()
 	}
 	// Read now, not when listed: a claim mounts its artifacts before it starts
 	// the agent.
@@ -679,11 +688,16 @@ func (p *persister) plan(b *base) (*plan, bool, error) {
 	p.settle(false)
 	aside, lost := p.track.take()
 	p.aside = aside
-	if p.track.usable() && time.Since(p.walkedAt) < fullWalkEvery {
+	p.walked = p.track.unusable()
+	if p.walked == "" && time.Since(p.walkedAt) >= fullWalkEvery {
+		p.walked = "due"
+	}
+	if p.walked == "" {
 		out, err := p.planTracked(b, aside)
 		if !errors.Is(err, errUnseenLinks) {
 			return out, true, err
 		}
+		p.walked = "unseen links"
 	}
 	out, err := p.planWalk(b)
 	if err == nil {
@@ -1043,11 +1057,36 @@ func (p *persister) captureDelta(ctx context.Context) (*Saved, error) {
 		return nil, err
 	}
 	b.delta, b.deltaDigest = &Saved{ETag: etag, Size: size}, plan.digest
-	p.log.Info("persist captured", "delta", true, "tracked", tracked, "changed", len(plan.changed), "deleted", len(plan.deleted),
+	p.log.Info("persist captured", "delta", true, "tracked", tracked, "walked", p.walked,
+		"changed", len(plan.changed), "changedIn", changedIn(plan.changed), "deleted", len(plan.deleted),
 		"size", size, "baseSize", b.saved.Size,
 		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
 		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
 	return b.total(), nil
+}
+
+// changedIn counts changed paths by the directory two levels down that holds
+// them, the most first and at most eight, so a capture's log shows where its
+// changes are without listing them.
+func changedIn(paths []string) []string {
+	counts := map[string]int{}
+	for _, rel := range paths {
+		parts := strings.SplitN(rel, "/", 3)
+		dir := parts[0]
+		if len(parts) == 3 {
+			dir += "/" + parts[1]
+		}
+		counts[dir]++
+	}
+	dirs := slices.Collect(maps.Keys(counts))
+	slices.SortFunc(dirs, func(a, b string) int {
+		return cmp.Or(cmp.Compare(counts[b], counts[a]), strings.Compare(a, b))
+	})
+	out := make([]string, 0, min(len(dirs), 8))
+	for _, dir := range dirs[:min(len(dirs), 8)] {
+		out = append(out, fmt.Sprintf("%s=%d", dir, counts[dir]))
+	}
+	return out
 }
 
 // captureFull uploads everything that differs from the image over the last
@@ -1086,7 +1125,8 @@ func (p *persister) captureFull(ctx context.Context) (*Saved, error) {
 	}
 	saved := &Saved{ETag: etag, Size: size}
 	p.lastDigest, p.lastSaved = plan.digest, saved
-	p.log.Info("persist captured", "tracked", tracked, "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size,
+	p.log.Info("persist captured", "tracked", tracked, "walked", p.walked,
+		"changed", len(plan.changed), "changedIn", changedIn(plan.changed), "deleted", len(plan.deleted), "size", size,
 		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
 		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
 	if !p.deltas {

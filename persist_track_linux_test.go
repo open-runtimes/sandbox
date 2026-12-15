@@ -182,6 +182,38 @@ func TestTracker_LostEventsFallBackToTheWalk(t *testing.T) {
 	}
 }
 
+// A warm pod can wait for a claim for longer than captures trust the tracker
+// alone: the bound runs from the claim, so the first capture after it is
+// still tracked.
+func TestTracker_LongWarmWaitStaysTracked(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore(t)
+	root := image(t)
+	time.Sleep(20 * time.Millisecond)
+	p := testPersister(t, root, store)
+	if err := p.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	p.walkedAt = p.walkedAt.Add(-2 * fullWalkEvery)
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "workspace/claimed", "x")
+	plan, tracked, err := p.plan(nil)
+	p.settle(false)
+	if err != nil || !tracked {
+		t.Fatalf("after a long wait: tracked %v (walked %q), err %v", tracked, p.walked, err)
+	}
+	if !slices.Contains(plan.changed, "workspace/claimed") {
+		t.Fatalf("plan lacks workspace/claimed: %v", plan.changed)
+	}
+	p.walkedAt = p.walkedAt.Add(-2 * fullWalkEvery)
+	if _, tracked, err := p.plan(nil); err != nil || tracked || p.walked != "due" {
+		t.Fatalf("past the bound: tracked %v, walked %q, err %v", tracked, p.walked, err)
+	}
+	p.settle(false)
+}
+
 func TestUnescapeMount(t *testing.T) {
 	t.Parallel()
 	for in, want := range map[string]string{

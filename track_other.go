@@ -17,6 +17,7 @@ func (t *tracker) watch(string)                      {}
 func (t *tracker) started()                          {}
 func (t *tracker) run()                              {}
 func (t *tracker) usable() bool                      { return false }
+func (t *tracker) unusable() string                  { return "untracked" }
 func (t *tracker) take() (map[string]struct{}, int)  { return nil, 0 }
 func (t *tracker) giveBack(map[string]struct{})      {}
 func (t *tracker) carriedPaths() map[string]struct{} { return nil }

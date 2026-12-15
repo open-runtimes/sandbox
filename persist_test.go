@@ -771,3 +771,15 @@ func TestCleanRel(t *testing.T) {
 		}
 	}
 }
+
+func TestChangedIn(t *testing.T) {
+	t.Parallel()
+	got := changedIn([]string{
+		"usr", "usr/lib", "usr/lib/a", "usr/lib/b", "usr/lib/x/y",
+		"root/.cache/go", "root/.cache/go/1", "tmp", "tmp/a",
+	})
+	want := []string{"usr/lib=3", "root/.cache=2", "tmp=2", "usr=2"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("changedIn = %v, want %v", got, want)
+	}
+}
