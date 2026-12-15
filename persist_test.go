@@ -3,7 +3,6 @@ package main
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
@@ -131,11 +130,12 @@ func (s *fakeStore) deltaArchived(t *testing.T) (names, deleted []string) {
 
 func entries(t *testing.T, object []byte) (names, deleted []string) {
 	t.Helper()
-	gz, err := gzip.NewReader(bytes.NewReader(object))
+	zr, err := newDecompressor(bytes.NewReader(object))
 	if err != nil {
 		t.Fatalf("open capture: %v", err)
 	}
-	tr := tar.NewReader(gz)
+	defer zr.Close()
+	tr := tar.NewReader(zr)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -586,7 +586,10 @@ func TestPersist_FailedRestoreFailsTheStart(t *testing.T) {
 func TestPersist_RestoreRefusesPathsOutsideTheRoot(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
+	gz, err := newCompressor(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tw := tar.NewWriter(gz)
 	for _, name := range []string{"../escape", "ok/../../escape2", "inside"} {
 		_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: 1})
@@ -616,7 +619,10 @@ func TestPersist_RestoreRefusesPathsOutsideTheRoot(t *testing.T) {
 func archiveOf(t *testing.T, deleted string, headers ...*tar.Header) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
+	gz, err := newCompressor(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tw := tar.NewWriter(gz)
 	for _, hdr := range headers {
 		if err := tw.WriteHeader(hdr); err != nil {
