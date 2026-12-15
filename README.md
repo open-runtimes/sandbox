@@ -151,7 +151,7 @@ processes start again on resume.
 2. **A capture** walks the filesystem and archives what changed since start (a
    path whose change time is at or after it, or one the image lacks: new and
    changed files, directories and symlinks), plus a list of the image's paths
-   that were deleted, as one gzipped tar. It is cumulative against the image,
+   that were deleted, as one zstd-compressed tar. It is cumulative against the image,
    so each full capture replaces the last one whole.
 3. **Captures run** on `POST /persist` and every `SANDBOX_PERSIST_INTERVAL` in
    the background. One with nothing new since the last upload uploads nothing.

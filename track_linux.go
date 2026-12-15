@@ -241,6 +241,26 @@ func (t *tracker) usable() bool {
 	return t.seeded && !t.broken && t.lost == t.seed
 }
 
+// unusable says why usable is false: "untracked" without a tracker, "unseeded"
+// before start, "broken" once a directory went unwatched, and "lost" once an
+// event was dropped. It is empty while the tracker is usable.
+func (t *tracker) unusable() string {
+	if t == nil {
+		return "untracked"
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case !t.seeded:
+		return "unseeded"
+	case t.broken:
+		return "broken"
+	case t.lost != t.seed:
+		return "lost"
+	}
+	return ""
+}
+
 // sync returns once every event raised before it was called is recorded.
 func (t *tracker) sync() {
 	if t == nil {

@@ -4,7 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
-	"compress/gzip"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -21,7 +21,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -34,7 +33,7 @@ import (
 //  1. lists the image's paths before anything runs, and notes the time;
 //  2. restores the sandbox's last capture over it, before it serves;
 //  3. captures what changed since that time on POST /persist, and every
-//     interval in the background, as one gzipped tar uploaded over the
+//     interval in the background, as one zstd-compressed tar uploaded over the
 //     previous one.
 //
 // Where the sidecar serves a second object (the delta), a capture after the
@@ -85,7 +84,7 @@ var errNoDelta = errors.New("the sidecar serves no delta object")
 var errStaleDelta = errors.New("delta builds on another base")
 
 // tempPattern names the capture's temporary file, which is never captured.
-const tempPattern = ".sandbox-persist-*.tar.gz"
+const tempPattern = ".sandbox-persist-*.tar.zst"
 
 // errTooLarge fails a capture whose archive passes the size cap.
 var errTooLarge = errors.New("capture exceeds the persist size limit")
@@ -142,6 +141,7 @@ type persister struct {
 	// containers of the pod can write to, unseen by inotify in here.
 	volatile []string
 	walkedAt time.Time           // the last full walk, or start
+	walked   string              // why the last plan walked, empty when it was tracked
 	listed   time.Duration       // how long the image listing took
 	aside    map[string]struct{} // what the current plan took from track
 
@@ -326,6 +326,13 @@ func (p *persister) start(ctx context.Context) error {
 	maps.DeleteFunc(p.image, func(rel string, _ bool) bool { return p.untracked(rel) })
 	if p.track != nil {
 		go p.track.run()
+	}
+	if ahead {
+		// The bound on trusting the tracker runs from the claim, not from the
+		// listing: a warm pod runs nothing that writes while it waits, and it
+		// can wait for longer than the bound, which made every capture of a
+		// claimed pod walk.
+		p.walkedAt = time.Now()
 	}
 	// Read now, not when listed: a claim mounts its artifacts before it starts
 	// the agent.
@@ -679,11 +686,16 @@ func (p *persister) plan(b *base) (*plan, bool, error) {
 	p.settle(false)
 	aside, lost := p.track.take()
 	p.aside = aside
-	if p.track.usable() && time.Since(p.walkedAt) < fullWalkEvery {
+	p.walked = p.track.unusable()
+	if p.walked == "" && time.Since(p.walkedAt) >= fullWalkEvery {
+		p.walked = "due"
+	}
+	if p.walked == "" {
 		out, err := p.planTracked(b, aside)
 		if !errors.Is(err, errUnseenLinks) {
 			return out, true, err
 		}
+		p.walked = "unseen links"
 	}
 	out, err := p.planWalk(b)
 	if err == nil {
@@ -1043,11 +1055,36 @@ func (p *persister) captureDelta(ctx context.Context) (*Saved, error) {
 		return nil, err
 	}
 	b.delta, b.deltaDigest = &Saved{ETag: etag, Size: size}, plan.digest
-	p.log.Info("persist captured", "delta", true, "tracked", tracked, "changed", len(plan.changed), "deleted", len(plan.deleted),
+	p.log.Info("persist captured", "delta", true, "tracked", tracked, "walked", p.walked,
+		"changed", len(plan.changed), "changedIn", changedIn(plan.changed), "deleted", len(plan.deleted),
 		"size", size, "baseSize", b.saved.Size,
 		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
 		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
 	return b.total(), nil
+}
+
+// changedIn counts changed paths by the directory two levels down that holds
+// them, the most first and at most eight, so a capture's log shows where its
+// changes are without listing them.
+func changedIn(paths []string) []string {
+	counts := map[string]int{}
+	for _, rel := range paths {
+		parts := strings.SplitN(rel, "/", 3)
+		dir := parts[0]
+		if len(parts) == 3 {
+			dir += "/" + parts[1]
+		}
+		counts[dir]++
+	}
+	dirs := slices.Collect(maps.Keys(counts))
+	slices.SortFunc(dirs, func(a, b string) int {
+		return cmp.Or(cmp.Compare(counts[b], counts[a]), strings.Compare(a, b))
+	})
+	out := make([]string, 0, min(len(dirs), 8))
+	for _, dir := range dirs[:min(len(dirs), 8)] {
+		out = append(out, fmt.Sprintf("%s=%d", dir, counts[dir]))
+	}
+	return out
 }
 
 // captureFull uploads everything that differs from the image over the last
@@ -1086,7 +1123,8 @@ func (p *persister) captureFull(ctx context.Context) (*Saved, error) {
 	}
 	saved := &Saved{ETag: etag, Size: size}
 	p.lastDigest, p.lastSaved = plan.digest, saved
-	p.log.Info("persist captured", "tracked", tracked, "changed", len(plan.changed), "deleted", len(plan.deleted), "size", size,
+	p.log.Info("persist captured", "tracked", tracked, "walked", p.walked,
+		"changed", len(plan.changed), "changedIn", changedIn(plan.changed), "deleted", len(plan.deleted), "size", size,
 		"millis", time.Since(began).Milliseconds(), "walkMillis", walked.Milliseconds(),
 		"writeMillis", (written - walked).Milliseconds(), "uploadMillis", (time.Since(began) - written).Milliseconds())
 	if !p.deltas {
@@ -1171,12 +1209,18 @@ func (c *limitWriter) Write(b []byte) (int, error) {
 
 func (p *persister) write(dst io.Writer, plan *plan, base string) error {
 	buffered := bufio.NewWriterSize(&limitWriter{w: dst, limit: p.maxBytes}, 1<<20)
-	gz, err := newGzipWriter(buffered, gzip.BestSpeed)
+	zw, err := newCompressor(buffered)
 	if err != nil {
 		return err
 	}
-	defer gz.Close()
-	tw := tar.NewWriter(gz)
+	closed := false
+	defer func() {
+		if !closed {
+			// Stops the encoder's goroutines; what it writes is discarded.
+			_ = zw.Close()
+		}
+	}()
+	tw := tar.NewWriter(zw)
 	if base != "" {
 		if err := tw.WriteHeader(&tar.Header{
 			Name: baseName, Typeflag: tar.TypeReg, Mode: 0o600, Format: tar.FormatPAX, Size: int64(len(base)),
@@ -1204,7 +1248,8 @@ func (p *persister) write(dst io.Writer, plan *plan, base string) error {
 	if err := tw.Close(); err != nil {
 		return err
 	}
-	if err := gz.Close(); err != nil {
+	closed = true
+	if err := zw.Close(); err != nil {
 		return err
 	}
 	return buffered.Flush()
@@ -1316,7 +1361,7 @@ func (p *persister) upload(ctx context.Context, body io.Reader, size int64, obje
 		return "", err
 	}
 	req.ContentLength = size // pre-signed PUTs take no chunked bodies
-	req.Header.Set("Content-Type", "application/gzip")
+	req.Header.Set("Content-Type", "application/zstd")
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("upload: %w", err)
@@ -1392,21 +1437,19 @@ func (c *counter) Read(b []byte) (int, error) {
 // A delta's first entry names the base it builds on: one that names another
 // is refused with errStaleDelta before anything is written.
 func (p *persister) extract(src io.Reader, base string) (*applied, error) {
-	gz, err := gzip.NewReader(src)
+	zr, err := newDecompressor(src)
 	if err != nil {
 		return nil, fmt.Errorf("open archive: %w", err)
 	}
-	var archive io.Reader = gz
-	// With a core to spare, decompress while the files are written.
-	if runtime.GOMAXPROCS(0) > 1 {
-		ahead := readAhead(gz)
-		defer ahead.Close()
-		archive = ahead
-	}
+	defer zr.Close()
 	done := &applied{}
 	// Directories known to exist, so each entry need not stat its parents.
 	made := map[string]bool{}
-	tr := tar.NewReader(archive)
+	// Directories known not to be symlinks.
+	safe := map[string]bool{}
+	files := p.startWriters()
+	defer files.stop()
+	tr := tar.NewReader(zr)
 	type dirState struct {
 		abs   string
 		mode  fs.FileMode
@@ -1455,9 +1498,32 @@ func (p *persister) extract(src io.Reader, base string) (*applied, error) {
 		if abs == p.self {
 			continue
 		}
-		if err := p.underSymlink(rel); err != nil {
+		if err := p.underSymlink(rel, safe); err != nil {
 			failed++
 			p.log.Warn("persist: path not restored", "path", "/"+rel, "error", err)
+			continue
+		}
+		delete(safe, abs)
+		if files.under[rel] && hdr.Typeflag != tar.TypeDir {
+			// A file or link replaces a directory files were sent into: they
+			// must be written first, or one would land through the link.
+			files.drain()
+		}
+		if hdr.Typeflag == tar.TypeReg && hdr.Size <= parallelFileMax {
+			// Under gVisor each of a file's syscalls costs about as much as
+			// writing it: the writers create files side by side.
+			if err := p.makeParent(abs, made); err != nil {
+				failed++
+				p.log.Warn("persist: path not restored", "path", "/"+rel, "error", err)
+				continue
+			}
+			delete(made, abs)
+			body := make([]byte, hdr.Size)
+			if _, err := io.ReadFull(tr, body); err != nil {
+				return nil, fmt.Errorf("read archive: %w", err)
+			}
+			files.send(fileJob{hdr: hdr, abs: abs, rel: rel, body: body})
+			done.paths = append(done.paths, rel)
 			continue
 		}
 		if err := p.apply(hdr, abs, tr, made); err != nil {
@@ -1473,6 +1539,12 @@ func (p *persister) extract(src io.Reader, base string) (*applied, error) {
 			dirs = append(dirs, dirState{abs, archiveMode(hdr), hdr.ModTime})
 		}
 	}
+	// Every file is written before anything is deleted or a directory's own
+	// mode and times are set.
+	if lost := files.wait(); len(lost) > 0 {
+		failed += len(lost)
+		done.paths = slices.DeleteFunc(done.paths, func(rel string) bool { return lost[rel] })
+	}
 	for _, name := range deleted {
 		rel, ok := cleanRel(name)
 		if !ok || p.skipped(rel) {
@@ -1487,7 +1559,7 @@ func (p *persister) extract(src io.Reader, base string) (*applied, error) {
 		done.deleted = append(done.deleted, rel)
 		// RemoveAll never follows the final name, but it resolves the ones
 		// before it: a symlink there would delete outside the root.
-		err := p.underSymlink(rel)
+		err := p.underSymlink(rel, nil)
 		if err == nil {
 			err = os.RemoveAll(filepath.Join(p.root, rel))
 		}
@@ -1515,12 +1587,100 @@ func (p *persister) extract(src io.Reader, base string) (*applied, error) {
 	return done, nil
 }
 
+// makeParent makes the directory abs is in, unless made says it exists.
+func (p *persister) makeParent(abs string, made map[string]bool) error {
+	parent := filepath.Dir(abs)
+	if made[parent] {
+		return nil
+	}
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	made[parent] = true
+	return nil
+}
+
+// parallelFileMax is the largest file a restore hands to its writers, read
+// into memory first; a larger one is written as it is read.
+const parallelFileMax = 1 << 20
+
+// fileWriters is the count of files a restore creates at once.
+const fileWriters = 16
+
+type fileJob struct {
+	hdr      *tar.Header
+	abs, rel string
+	body     []byte
+}
+
+// writers creates the files of a restore on several goroutines. Each entry of
+// a capture names a path no other entry does, and its parent is made before
+// it is sent, so the files it writes at once never touch each other.
+type writers struct {
+	jobs    chan fileJob
+	wg      sync.WaitGroup
+	pending sync.WaitGroup
+	// under holds the directories of the files sent since the last drain.
+	under map[string]bool
+	mu    sync.Mutex
+	lost  map[string]bool
+	done  bool
+}
+
+func (p *persister) startWriters() *writers {
+	w := &writers{jobs: make(chan fileJob, 2*fileWriters), under: map[string]bool{}, lost: map[string]bool{}}
+	for range fileWriters {
+		w.wg.Go(func() {
+			for job := range w.jobs {
+				if err := p.apply(job.hdr, job.abs, bytes.NewReader(job.body), nil); err != nil {
+					p.log.Warn("persist: path not restored", "path", "/"+job.rel, "error", err)
+					w.mu.Lock()
+					w.lost[job.rel] = true
+					w.mu.Unlock()
+				}
+				w.pending.Done()
+			}
+		})
+	}
+	return w
+}
+
+func (w *writers) send(job fileJob) {
+	for dir := path.Dir(job.rel); dir != "." && !w.under[dir]; dir = path.Dir(dir) {
+		w.under[dir] = true
+	}
+	w.pending.Add(1)
+	w.jobs <- job
+}
+
+// drain returns once every file sent so far is written.
+func (w *writers) drain() {
+	w.pending.Wait()
+	clear(w.under)
+}
+
+// wait returns once every file sent is written, with the ones that were not.
+func (w *writers) wait() map[string]bool {
+	w.stop()
+	return w.lost
+}
+
+// stop ends the writers once they finish what was sent.
+func (w *writers) stop() {
+	if !w.done {
+		w.done = true
+		close(w.jobs)
+		w.wg.Wait()
+	}
+}
+
+// apply writes one entry at abs. With made, it makes the parent directory
+// unless made holds it; without, the caller made it.
 func (p *persister) apply(hdr *tar.Header, abs string, body io.Reader, made map[string]bool) error {
-	if parent := filepath.Dir(abs); !made[parent] {
-		if err := os.MkdirAll(parent, 0o755); err != nil {
+	if made != nil {
+		if err := p.makeParent(abs, made); err != nil {
 			return err
 		}
-		made[parent] = true
 	}
 	mode := archiveMode(hdr)
 	switch hdr.Typeflag {
@@ -1585,11 +1745,18 @@ func archiveMode(hdr *tar.Header) fs.FileMode {
 // capture walks without following links, so its names never pass through one;
 // a link there now (in the image, or restored earlier from the same archive)
 // would send a write or a delete somewhere else.
-func (p *persister) underSymlink(rel string) error {
+//
+// safe, when not nil, holds directories already found to be real ones, so a
+// restore stats each parent once rather than once per entry under it. Whoever
+// replaces one of them must drop it.
+func (p *persister) underSymlink(rel string, safe map[string]bool) error {
 	dir := p.root
 	parts := strings.Split(rel, "/")
 	for _, part := range parts[:len(parts)-1] {
 		dir = filepath.Join(dir, part)
+		if safe[dir] {
+			continue
+		}
 		info, err := os.Lstat(dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -1599,6 +1766,9 @@ func (p *persister) underSymlink(rel string) error {
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
 			return fmt.Errorf("parent %s is a symlink", dir)
+		}
+		if safe != nil && info.IsDir() {
+			safe[dir] = true
 		}
 	}
 	return nil
