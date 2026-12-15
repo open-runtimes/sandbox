@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"compress/gzip"
 	"io"
 	"runtime"
 
@@ -17,9 +19,21 @@ func newCompressor(dst io.Writer) (io.WriteCloser, error) {
 	)
 }
 
-// newDecompressor reads a capture. It decodes ahead on its own goroutines, so
-// a restore decompresses its archive while it writes the files. Close it to
-// stop them.
-func newDecompressor(src io.Reader) (*zstd.Decoder, error) {
-	return zstd.NewReader(src, zstd.WithDecoderConcurrency(0))
+// gzipMagic opens a gzip stream (RFC 1952), which captures were before zstd.
+const gzipMagic = "\x1f\x8b"
+
+// newDecompressor reads a capture. A zstd one decodes ahead on its own
+// goroutines, so a restore decompresses its archive while it writes the files;
+// one written as gzip, before captures moved to zstd, still reads. Close it to
+// stop the goroutines.
+func newDecompressor(src io.Reader) (io.ReadCloser, error) {
+	buffered := bufio.NewReader(src)
+	if head, _ := buffered.Peek(len(gzipMagic)); string(head) == gzipMagic {
+		return gzip.NewReader(buffered)
+	}
+	zr, err := zstd.NewReader(buffered, zstd.WithDecoderConcurrency(0))
+	if err != nil {
+		return nil, err
+	}
+	return zr.IOReadCloser(), nil
 }

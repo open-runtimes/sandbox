@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -63,6 +64,26 @@ func TestCompressorRoundTrips(t *testing.T) {
 type failingWriter struct{ err error }
 
 func (f failingWriter) Write([]byte) (int, error) { return 0, f.err }
+
+// A capture written as gzip, before captures moved to zstd, still restores.
+func TestExtractReadsAGzipCapture(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "old", Typeflag: tar.TypeReg, Mode: 0o644, Size: 3})
+	_, _ = tw.Write([]byte("gz\n"))
+	_ = tw.Close()
+	_ = gz.Close()
+	root := t.TempDir()
+	p := &persister{root: root, log: slog.New(slog.DiscardHandler)}
+	if _, err := p.extract(&buf, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "old")); err != nil || string(got) != "gz\n" {
+		t.Fatalf("read %q, %v", got, err)
+	}
+}
 
 // A write that fails below the compressor fails the capture.
 func TestCompressorReportsAFailedWrite(t *testing.T) {
