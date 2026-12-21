@@ -10,7 +10,7 @@
 # images: gcc, make and the -dev headers native npm, pip and cargo builds need.
 # The base is pinned by digest and mise by checksum: an image that runs
 # untrusted code should never change underfoot.
-FROM buildpack-deps:trixie@sha256:53cc146418fe93a530d1e2dc2deac5ed5b075e3612d5e17ab3b5f6bfaade48fb
+FROM buildpack-deps:trixie@sha256:9ee2912b56201d736f585ef31f2ded84cd003b072c500d771d754d02c7f66dcc
 
 ARG TARGETARCH
 ARG MISE_VERSION=2026.12.6
